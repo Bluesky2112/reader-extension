@@ -18,15 +18,14 @@ chưa kể lần nạp model đầu tiên (1,8–1,9 s khi OS cache còn nóng, 
 | Trình duyệt | Chrome hoặc Edge (Chromium), MV3 | `manifest.json` đặt `minimum_chrome_version: 116` |
 | Hệ điều hành | Windows + PowerShell 5.1+ | `host/install.ps1` có `#requires -Version 5.1` |
 | Node.js | `>= 22` (`package.json` → `engines`) | Chỉ cần để **chạy test**, không cần để dùng extension |
-| Python | venv 3.11 **đã có sẵn stack TTS** — mặc định `F:\source\reup\client\.venvs\tts\Scripts\python.exe` (3.11.18, 64-bit) | Repo **không** cài package này giúp bạn |
+| Python | venv 3.11 **đã có sẵn stack TTS** — mặc định `%READALOUD_PY% (venv TTS; auto-detect: -PythonPath → READALOUD_PY → %LOCALAPPDATA%\ReadAloudLite\venv → PATH python)` (3.11.18, 64-bit) | Repo **không** cài package này giúp bạn |
 | Packages | `vieneu>=3.8.5`, `onnxruntime>=1.32.0`, `soundfile>=0.14.0`, `librosa>=0.11.0` | Xem `host/requirements.txt` |
-| Model | `F:\source\reup\client\models\vieneu` (layout HF cache, ~581 MB, có thư mục `hub\`) | Đọc trực tiếp trên đĩa, không copy vào repo |
+| Model | `%READALOUD_MODEL% (HF cache; auto-detect: -ModelDir → READALOUD_MODEL → HF_HOME → %LOCALAPPDATA%\ReadAloudLite\models)` (layout HF cache, ~581 MB, có thư mục `hub\`) | Đọc trực tiếp trên đĩa, không copy vào repo |
 | Voices | `%APPDATA%\CVSS\voices\voices.json` (schema 2, 25 tên, mặc định `Adam bựa`) | |
 | Định danh | `key` trong `manifest.json` | Sinh ra extension ID ổn định cho `allowed_origins` |
 | Quyền | Ghi được `HKCU` | **Không cần admin** |
 
-Ba đường dẫn trên (venv, model, voices) là **giá trị mặc định của `install.ps1`**. Máy nào đặt
-khác chỗ thì phải truyền cờ tương ứng:
+`install.ps1` không có đường dẫn mặc định hardcode: nó tự dò Python (`-PythonPath` → `READALOUD_PY` → `%LOCALAPPDATA%\ReadAloudLite\venv` → `python` trên PATH), model (`-ModelDir` → `READALOUD_MODEL` → `HF_HOME` → `%LOCALAPPDATA%\ReadAloudLite\models`) và voices (`-VoicesFile` → `READALOUD_VOICES` → `%APPDATA%\CVSS\voices\voices.json`). Máy nào đặt chỗ khác thì truyền cờ tương ứng:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\host\install.ps1 `
@@ -39,7 +38,7 @@ Kiểm tra nhanh runtime trước khi cài (một lần):
 
 ```powershell
 $env:PYTHONUTF8 = "1"
-& "F:\source\reup\client\.venvs\tts\Scripts\python.exe" -c `
+& "%READALOUD_PY% (venv TTS; auto-detect: -PythonPath → READALOUD_PY → %LOCALAPPDATA%\ReadAloudLite\venv → PATH python)" -c `
   "import importlib.metadata as m; print(m.version('vieneu'))"
 ```
 
@@ -120,7 +119,7 @@ Nếu muốn kiểm tra phần tổng hợp mà không cần trình duyệt:
 
 ```powershell
 $env:PYTHONUTF8 = "1"
-& "F:\source\reup\client\.venvs\tts\Scripts\python.exe" host\_smoke.py
+& "%READALOUD_PY% (venv TTS; auto-detect: -PythonPath → READALOUD_PY → %LOCALAPPDATA%\ReadAloudLite\venv → PATH python)" host\_smoke.py
 # → %TEMP%\t2s_smoke.wav (48 kHz, 16-bit mono)
 ```
 
