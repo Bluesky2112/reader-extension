@@ -1,0 +1,21 @@
+piper_phonemize (piper-wasm) - MIT
+
+`piper_phonemize.js`, `piper_phonemize.wasm` and `piper_phonemize.data` in this
+directory are the Emscripten build published by
+https://github.com/diffusion-studio/piper-wasm (build recipe derived from
+https://github.com/wide-video/piper-wasm), which compiles together:
+
+  - piper-phonemize  https://github.com/wide-video/piper-phonemize  (MIT)
+  - Piper (VITS)     https://github.com/rhasspy/piper               (MIT) - full text in LICENSE.piper
+  - espeak-ng        https://github.com/espeak-ng/espeak-ng          (GPL-3.0) - full text in LICENSE.espeak-ng
+
+The wrapper/build glue is MIT; the bundled espeak-ng runtime and its data file
+(piper_phonemize.data) remain GPL-3.0. The extension ships these binaries
+unmodified, except for one appended line in `piper_phonemize.js`
+(`export { createPiperPhonemize };`, plus its one-line comment) so the factory
+can be imported as an ES module.
+
+Corresponding source: the exact upstream repositories listed above (see
+vendor/THIRD_PARTY.md for the version/links); the build directory of
+diffusion-studio/piper-wasm contains the generated artifacts that were copied
+here.

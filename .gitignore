@@ -1,0 +1,8 @@
+node_modules/
+.worktrees/
+.scratch/
+.task/
+data/
+.env
+.env.*
+*.log

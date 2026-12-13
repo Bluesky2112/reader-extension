@@ -1,38 +1,105 @@
 <!DOCTYPE html>
-<html>
+<html lang="vi">
 <head>
   <meta charset="utf-8">
   <style>
-    body { width: 250px; padding: 12px; font-family: sans-serif; }
-    label { display: block; margin-top: 12px; margin-bottom: 6px; font-size: 13px; font-weight: bold;}
-    input[type="range"], select { width: 100%; box-sizing: border-box; }
-    #val { font-weight: normal; color: #1a73e8; }
-    
-    /* Style cho công tắc */
-    .switch-container { display: flex; align-items: center; justify-content: space-between; margin-bottom: 15px; padding-bottom: 10px; border-bottom: 1px solid #eee; }
-    .switch { position: relative; display: inline-block; width: 40px; height: 22px; }
+    :root { color-scheme: light; }
+    body {
+      width: 300px;
+      margin: 0;
+      padding: 14px;
+      font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+      color: #202124;
+      background: #fff;
+    }
+    h1 { margin: 0 0 10px; font-size: 15px; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .switch-container {
+      display: flex; align-items: center; justify-content: space-between;
+      padding-bottom: 10px; margin-bottom: 4px; border-bottom: 1px solid #eee;
+    }
+    .switch { position: relative; display: inline-block; width: 40px; height: 22px; flex: none; }
     .switch input { opacity: 0; width: 0; height: 0; }
-    .slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background-color: #ccc; transition: .4s; border-radius: 22px; }
-    .slider:before { position: absolute; content: ""; height: 16px; width: 16px; left: 3px; bottom: 3px; background-color: white; transition: .4s; border-radius: 50%; }
-    input:checked + .slider { background-color: #1a73e8; }
-    input:checked + .slider:before { transform: translateX(18px); }
+    .snap { position: absolute; inset: 0; background: #ccc; border-radius: 22px; transition: .2s; cursor: pointer; }
+    .snap::before {
+      content: ""; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px;
+      background: #fff; border-radius: 50%; transition: .2s;
+    }
+    input:checked + .snap { background: #1a73e8; }
+    input:checked + .snap::before { transform: translateX(18px); }
+    label.field { display: block; margin: 12px 0 5px; font-weight: 600; font-size: 12px; }
+    select { width: 100%; box-sizing: border-box; padding: 5px 6px; font: inherit; }
+    input[type="range"] { width: 100%; box-sizing: border-box; }
+    .value { font-weight: 400; color: #1a73e8; }
+    .hint { color: #5f6368; font-size: 11.5px; margin-top: 4px; }
+    .card { margin-top: 8px; padding: 9px 10px; border: 1px solid #e6e6e6; border-radius: 8px; background: #fafbfc; }
+    .status-line { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #9aa0a6; flex: none; }
+    .dot.ready { background: #1e8e3e; }
+    .dot.busy { background: #f9ab00; }
+    .dot.error { background: #d93025; }
+    .bar { height: 5px; margin-top: 7px; border-radius: 3px; background: #e8eaed; overflow: hidden; display: none; }
+    .bar > span { display: block; height: 100%; width: 0; background: #1a73e8; transition: width .2s; }
+    .buttons { display: flex; gap: 8px; margin-top: 9px; }
+    button {
+      flex: 1; padding: 6px 8px; border-radius: 6px; border: 1px solid #dadce0;
+      background: #fff; font: 600 12px system-ui, sans-serif; cursor: pointer;
+    }
+    button.primary { background: #1a73e8; border-color: #1a73e8; color: #fff; }
+    button.danger { color: #d93025; }
+    button:disabled { opacity: .5; cursor: default; }
+    a { color: #1a73e8; font-size: 11.5px; text-decoration: none; }
+    footer { margin-top: 12px; padding-top: 9px; border-top: 1px solid #eee; color: #5f6368; font-size: 11px; }
   </style>
 </head>
 <body>
+  <h1>Read Aloud Lite</h1>
+
   <div class="switch-container">
-    <span style="font-weight: bold; font-size: 14px;">Bật Extension</span>
+    <span style="font-weight: 600">Bật extension</span>
     <label class="switch">
       <input type="checkbox" id="enableToggle">
-      <span class="slider"></span>
+      <span class="snap"></span>
     </label>
   </div>
 
-  <label>Chọn giọng đọc:</label>
+  <label class="field" for="engineSelect">Cách đọc</label>
+  <select id="engineSelect">
+    <option value="auto">Tự động - neural khi sẵn sàng, giọng máy khi chưa</option>
+    <option value="neural">Neural on-device (Piper) - chất lượng tốt nhất</option>
+    <option value="system">Giọng hệ điều hành - tức thì, không tải model</option>
+  </select>
+  <div class="hint" id="engineHint"></div>
+
+  <label class="field" for="voiceSelect">Giọng neural</label>
   <select id="voiceSelect"></select>
 
-  <label>Tốc độ đọc: <span id="val">1.0</span>x</label>
+  <div class="card">
+    <div class="status-line">
+      <span class="dot" id="voiceDot"></span>
+      <span id="voiceStatus">Đang kiểm tra…</span>
+    </div>
+    <div class="bar" id="voiceBar"><span></span></div>
+    <div class="buttons">
+      <button id="downloadBtn" class="primary">Tải giọng</button>
+      <button id="removeBtn" class="danger">Xoá model</button>
+    </div>
+    <div class="hint" id="voiceNote"></div>
+  </div>
+
+  <label class="field" for="systemVoiceSelect">Giọng hệ điều hành (dự phòng)</label>
+  <select id="systemVoiceSelect"></select>
+
+  <label class="field" for="rate">Tốc độ đọc: <span class="value" id="val">1.0</span>x</label>
   <input type="range" id="rate" min="0.5" max="2" step="0.1" value="1">
-  
-  <script src="popup.js"></script>
+
+  <footer>
+    <div class="row">
+      <span id="runtimeInfo">—</span>
+      <a href="#" id="docsLink">Vì sao chọn Piper?</a>
+    </div>
+  </footer>
+
+  <script type="module" src="popup.js"></script>
 </body>
 </html>

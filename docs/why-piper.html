@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Read Aloud Lite - vì sao chọn Piper?</title>
+  <style>
+    body { max-width: 760px; margin: 40px auto; padding: 0 20px; font: 15px/1.65 system-ui, sans-serif; color: #202124; }
+    h1 { font-size: 24px; margin-bottom: 4px; }
+    h2 { font-size: 18px; margin-top: 30px; }
+    code { background: #f1f3f4; padding: 1px 4px; border-radius: 4px; font-size: .92em; }
+    .lead { color: #5f6368; margin-top: 0; }
+    table { border-collapse: collapse; width: 100%; margin: 14px 0; font-size: 14px; }
+    th, td { border: 1px solid #e0e0e0; padding: 7px 9px; text-align: left; vertical-align: top; }
+    th { background: #f8f9fa; }
+    .note { background: #f8f9fa; border-left: 3px solid #1a73e8; padding: 10px 14px; margin: 18px 0; }
+    ul { padding-left: 22px; }
+  </style>
+</head>
+<body>
+  <h1>Vì sao chọn Piper?</h1>
+  <p class="lead">Ghi chú kỹ thuật cho TEXT2SPEAK-1 - quyết định đổi engine đọc.</p>
+
+  <h2>1. Tech notes trong spec không dùng được cho repo này</h2>
+  <p>
+    Tech notes mô tả <code>vieneu 3.8.5</code> + <code>onnxruntime 1.32</code> + <code>soundfile</code> +
+    <code>librosa</code> chạy trong venv Python <code>.venvs/tts</code>, model MOSS ONNX trong
+    <code>client/models/vieneu</code> và giọng đọc trong <code>%APPDATA%\CVSS\voices</code>. Đó là
+    stack của một <strong>ứng dụng desktop Python</strong> (CVSS), không phải của extension này.
+  </p>
+  <ul>
+    <li>Trước lần refactor này repo chỉ có Chrome MV3: <code>content.js</code>, <code>popup.js</code>, <code>manifest.json</code> - không có Python, không có tiến trình nền.</li>
+    <li>Content script / popup / service worker không chạy được Python, <code>soundfile</code>, <code>librosa</code>, không có venv và không đọc được <code>%APPDATA%</code>.</li>
+    <li>Muốn dùng đúng stack đó phải kèm một local server / native host: nặng, phải cài đặt, mất tính "cài là chạy" của extension; MV3 cũng cấm tải mã từ xa.</li>
+    <li>Có một bản port sang trình duyệt (VieNeu v3 Turbo + <code>onnxruntime-web</code>), nhưng dung lượng quá lớn - xem mục 2.</li>
+  </ul>
+
+  <h2>2. Vì sao không dùng VieNeu trong extension này</h2>
+  <p>
+    Tech notes của spec dùng VieNeu, nên đây là câu trả lời trực tiếp cho phần "lý do vì sao".
+    Có hai phiên bản VieNeu, cả hai đều không đạt yêu cầu "đọc hay hơn mà không ảnh hưởng hiệu năng,
+    bấm là đọc ngay" của một extension load-unpacked.
+  </p>
+  <p><strong>a) Bản trong tech notes là stack Python của ứng dụng desktop.</strong></p>
+  <ul>
+    <li>Tech notes ghi <code>vieneu 3.8.5</code> + <code>onnxruntime 1.32.0</code> (bản Python), <code>soundfile</code> 0.14, <code>librosa</code> 0.11, runtime riêng <code>.venvs/tts</code>, model trong <code>client/models/vieneu</code> và 25 giọng trong <code>%APPDATA%\CVSS\voices\voices.json</code>.</li>
+    <li>MV3 không có Python, không có <code>%APPDATA%</code>, không có venv. Mang nguyên stack này sang là phải kèm native host / local server: extension không còn là load-unpacked chạy ngay, và vẫn vướng lệnh cấm tải mã từ xa.</li>
+  </ul>
+  <p><strong>b) Bản port sang trình duyệt thì có thật, nhưng nặng gấp ~4,1 lần (bỏ tầng cloning) tới ~5,3 lần (tải đủ) Piper.</strong></p>
+  <ul>
+    <li>Tồn tại <em>VieNeu v3 Turbo</em> chạy bằng <code>onnxruntime-web</code>: model tại Hugging Face
+      <code>duyquangnvx/vieneu-web-models</code> (Apache-2.0). Bản triển khai trình duyệt upstream được
+      link ngay trong model card của repo đó; không có repo GitHub riêng đang hoạt động để trích dẫn.</li>
+    <li>Kích thước phải tải, cộng từ <code>manifest.json</code> của repo HF:
+      <ul>
+        <li>tầng <code>text</code> 50,2 MB: từ điển <code>sea_g2p.bin</code> 50,1 MB + <code>voices.json</code>.</li>
+        <li>tầng <code>speech</code> 212,0 MB: backbone dùng chung 103,9 MB, 16 audio head ~3,1 MB mỗi cái
+          (~50 MB), decode dùng chung của audio-tokenizer 44,2 MB, acoustic model 7,2 MB,
+          <code>heads.bin</code> 1,9 MB, cộng vài đồ thị ONNX nhỏ.</li>
+        <li>tầng <code>cloning</code> 73,6 MB (chỉ cần nếu muốn clone giọng):
+          <code>moss_audio_tokenizer_encode.data</code> 44,5 MB, <code>speaker_encoder.onnx</code> 28,3 MB,
+          <code>moss_audio_tokenizer_encode.onnx</code> 0,8 MB.</li>
+      </ul>
+      Tổng: <strong>≈262 MB nếu bỏ tầng cloning, ≈336 MB nếu tải đủ</strong> - so với 63,2 MB của VAIS1000, tức ~4,1 lần nếu bỏ tầng cloning và ~5,3 lần nếu tải đủ.</li>
+    <li>Báo cáo của bên thứ ba: working set ~650 MB khi chạy và RTF ~0,5 trên CPU native.</li>
+    <li>Piper VAIS1000 chỉ 63 221 984 byte. Như vậy VieNeu tốn ~4,1 lần (bỏ cloning) tới ~5,3 lần (tải đủ) dung lượng model, chưa kể RAM,
+      nên vượt xa ngưỡng "lite / không ảnh hưởng hiệu năng".</li>
+  </ul>
+  <p>
+    Kết luận: VieNeu được ghi nhận là <strong>engine tuỳ chọn cho tương lai</strong> (chỉ tải khi người
+    dùng chủ động chọn), không đóng gói trong bản này.
+  </p>
+  <p>
+    Kokoro (lựa chọn "Piper/Kokoro" trong câu hỏi trước) thì Kokoro v1.0 không có giọng tiếng Việt
+    (chỉ en/ja/zh/es/fr/hi/it/pt), nên với tiếng Việt + chạy WASM trong extension, Piper VAIS1000 là
+    lựa chọn neural duy nhất ở đây.
+  </p>
+
+  <h2>3. Lựa chọn đã chốt: neural on-device (phương án c)</h2>
+  <p>
+    Engine mới là <strong>Piper (VITS) chạy trong WebAssembly</strong> qua ONNX Runtime Web, với
+    espeak-ng biên dịch sang WASM để chuyển văn bản thành âm vị tiếng Việt. Toàn bộ runtime
+    nằm trong <code>vendor/</code> của extension nên không vi phạm quy định "không tải mã từ xa"
+    của MV3. Chỉ <em>dữ liệu model</em> được tải về một lần rồi lưu vào OPFS.
+  </p>
+  <table>
+    <tr><th>Giọng</th><th>Kích thước</th><th>Đặc điểm</th></tr>
+    <tr><td><code>vi_VN-vais1000-medium</code></td><td>63 221 984 byte</td><td>Giọng neural tiếng Việt 22 050 Hz; espeak voice <code>vi</code>; <code>noise_scale</code> 0.5, <code>noise_w</code> 0.333; bảng <code>phoneme_id_map</code> có đủ chữ số thanh điệu (1-6) và các âm đôi.</td></tr>
+  </table>
+  <p>
+    Runtime đi kèm: ONNX Runtime Web 1.20.1 + <code>piper_phonemize</code> wasm ~0,6 MB + dữ liệu
+    espeak-ng ~18 MB (nằm sẵn trong <code>vendor/</code>, không tải qua mạng).
+  </p>
+  <div class="note">
+    Bản <code>vi_VN-vivos-x_low</code> (28 MB) không được đưa vào: bảng âm vị của nó không có
+    thanh điệu tiếng Việt (không có chữ số 1-6 lẫn dấu kết hợp), nên đọc tiếng Việt thành giọng
+    phẳng, sai nghĩa. Muốn nhẹ và tức thì thì dùng <strong>"Giọng hệ điều hành"</strong>.
+  </div>
+
+  <h2>4. Vẫn giữ được "bấm là đọc ngay"</h2>
+  <p>Model lớn không thể vừa tải vừa đọc tức thì, nên có ba lớp bù trừ:</p>
+  <ul>
+    <li><strong>Nạp sẵn đúng lúc:</strong> engine được nạp khi mở trình duyệt, khi đổi giọng/chế độ, và khi bạn bôi đen văn bản. Chrome tự đóng audio host ~30 giây sau khi hết tiếng, nên model bị gỡ khỏi RAM lúc đó (vẫn nằm trong OPFS, không tải lại); lần chọn kế tiếp nạp lại khoảng 1,5 giây. Đây là lý do có bước nạp khi bôi đen - không có tiến trình nền vĩnh viễn giữ 150-300 MB.</li>
+    <li><strong>Chia câu + tổng hợp trước:</strong> câu đầu tiên được cắt ngắn (~90 ký tự), tổng hợp xong là phát ngay; phần còn lại được tổng hợp trước tối đa 2 câu, nối tiếp trong một hàng đợi của worker, và phát nối tiếp trong lúc đang đọc. Không có suy luận song song.</li>
+    <li><strong>Chế độ "Tự động":</strong> click đầu tiên sau khoảng 30 giây im lặng có thể đọc ngay bằng giọng hệ điều hành trong lúc Piper nạp lại; click sau dùng Piper. Chế độ "Neural" thì luôn chờ Piper (~1,5 giây sau khi bị đóng, lâu hơn ở lần tải model đầu tiên).</li>
+  </ul>
+  <p>
+    Đo trên model VAIS1000 với WASM 1 luồng (máy dev): âm vị hoá ~20 ms/câu, một câu ~2,5 giây
+    tiếng tốn ~380 ms tổng hợp. Bản Chrome bật được 2-4 luồng WASM (cần
+    <code>cross_origin_isolated</code>) nên còn nhanh hơn.
+  </p>
+  <p><strong>Đã kiểm chứng trên máy thử (Edge 158, headless):</strong></p>
+  <ul>
+    <li>Nạp engine lần đầu kèm tải 63 MB: 4,6 giây; tổng hợp 425 ms cho 2,41 giây âm thanh 22,05 kHz.</li>
+    <li>Sau khi Chrome đóng audio host (idle ~35 giây): <code>runtime.getContexts</code> trả về rỗng, nạp lại từ OPFS ~1,5 giây (1503 ms).</li>
+    <li>Click đầu khi <strong>chưa có model</strong> (chưa nằm trong OPFS): ack 21 ms, đọc ngay bằng giọng hệ điều hành (<code>reason: not-downloaded</code>).</li>
+    <li>Click neural khi model <strong>đã có trong OPFS</strong> và engine <strong>đang ấm</strong> (đã qua một lần tải model + nạp sẵn khi chọn giọng): ack 2 ms, engine sẵn sàng sau 265 ms. Đây <strong>không</strong> phải số đo của lần click đầu tiên khi chưa có model.</li>
+  </ul>
+
+  <h2>5. Đánh đổi đã biết</h2>
+  <table>
+    <tr><th>Tiêu chí</th><th>Trước (Web Speech API)</th><th>Sau (Piper WASM)</th></tr>
+    <tr><td>Chất lượng</td><td>Phụ thuộc giọng cài trên máy</td><td>Giọng neural cố định, tự nhiên hơn</td></tr>
+    <tr><td>Lần đầu</td><td>0 giây</td><td>Tải model 63 MB (một lần); sau đó nạp lại từ OPFS ~1,5 giây (đo trên máy thử)</td></tr>
+    <tr><td>Bấm đọc</td><td>Tức thì</td><td>Model đã nạp: ~0,3-0,5 giây tới tiếng đầu (ước tính cho câu đầu ngắn ~90 ký tự, tuỳ CPU). Sau ~30 giây im lặng Chrome đã đóng audio host: chế độ Tự động dùng giọng máy ngay rồi chuyển Piper, chế độ Neural chờ ~1,5 giây</td></tr>
+    <tr><td>RAM/CPU</td><td>Rất thấp</td><td>Ước tính thêm ~150-300 MB RAM khi engine đang nạp (chưa đo chính xác); Chrome gỡ model sau ~30 giây idle; CPU lúc tổng hợp</td></tr>
+    <tr><td>Quyền riêng tư</td><td>Văn bản do engine hệ điều hành xử lý</td><td>Văn bản không rời khỏi máy; chỉ tải model một lần từ Hugging Face</td></tr>
+  </table>
+  <div class="note">
+    Nếu ưu tiên tuyệt đối độ trễ hoặc máy yếu, chọn <strong>"Giọng hệ điều hành"</strong> trong popup:
+    không tải model, không tốn RAM, đọc tức thì.
+  </div>
+
+  <h2>6. Những gì đã được dọn dẹp trong lần refactor này</h2>
+  <ul>
+    <li>Bỏ đoạn chèn <code>"Vâng, "</code> vào mọi câu đọc.</li>
+    <li>Bỏ <code>MutationObserver</code> theo dõi toàn bộ DOM của trang; chỉ còn một interval nhẹ 1,5 giây khi đang đọc để gắn lại nút Dừng nếu trang xoá mất.</li>
+    <li>Tách engine khỏi content script: mọi thứ nặng chạy trong offscreen document + Web Worker, trang web không bị block.</li>
+    <li>Tổng hợp trước tối đa 2 câu nối tiếp, phát nối liền, cách nhau ~30 ms (<code>AudioBufferSourceNode</code> xếp lịch tuần tự với <code>gap</code> 30 ms trong <code>lib/playback.js</code>), dừng là dừng ngay (worker cancellation).</li>
+  </ul>
+
+  <h2>7. Ghi chú kỹ thuật đã kiểm chứng</h2>
+  <ul>
+    <li>
+      <strong>Không dùng trực tiếp <code>phoneme_ids</code> của piper_phonemize.</strong> Công cụ trả
+      id theo bảng cố định của nó; với giọng có bảng ký hiệu nhỏ hơn, ONNX Runtime báo
+      <code>Gather indices out of bounds</code>. Engine lấy <code>phonemes</code> rồi tự ánh xạ qua
+      <code>phoneme_id_map</code> của từng giọng (BOS, PAD, từng âm vị + PAD, EOS; BOS/PAD/EOS lấy
+      theo ký hiệu <code>^</code>, <code>_</code>, <code>$</code> của chính bảng đó, mặc định 1/0/2 - đã
+      đối chiếu khớp 100% với đầu ra của công cụ cho giọng đang đóng gói).
+    </li>
+    <li>
+      <strong>Một instance espeak-ng dùng lại cho mọi câu.</strong> Module chứa 18 MB từ điển trong
+      heap; tạo mới mỗi câu sẽ copy toàn bộ 18 MB mỗi lần. Đo thực tế: ~16-26 ms/câu khi dùng lại.
+    </li>
+    <li><strong>Đã chạy model thật trong kiểm thử thủ công:</strong> 73 âm vị -&gt; 149 id -&gt; 2,5 giây âm thanh 22 kHz, không im lặng.</li>
+  </ul>
+
+  <h2>8. Giấy phép</h2>
+  <ul>
+    <li>ONNX Runtime Web - MIT (Microsoft).</li>
+    <li>Piper / piper-wasm - MIT (Rhasspy, diffusion-studio).</li>
+    <li>espeak-ng (âm vị hoá, GPL-3.0) - đi kèm dưới dạng WASM; xem <code>vendor/THIRD_PARTY.md</code>.</li>
+  </ul>
+</body>
+</html>
