@@ -10,7 +10,8 @@ Threading model (this is what makes "bấm là đọc" work):
   and ``ping`` reply in well under a millisecond even while audio is being
   synthesised;
 * one **worker thread** owns the single in-flight synthesis slot and writes the
-  audio frames;
+  audio frames; it also performs the (lazily) guarded model load *before* the
+  job, so the 120 s load deadline never covers synthesis itself;
 * a **watchdog thread** enforces the 120 s per-sentence deadline and exits the
   process when it has been orphaned (parent pid changed).
 
@@ -326,29 +327,31 @@ class Host:
                 self._warm_requested = False
                 self._current = job
 
-            self._arm_load_guard()
-            try:
-                if warm and not self.engine.loaded:
-                    log("warm: loading model in worker")
-                    self.engine.load()
-            except EngineError as error:
-                log(f"warm failed code={error.code}")
-                self.engine.note_error(error.message)
-            except Exception as error:  # noqa: BLE001 - never kill the worker
-                log(f"warm crashed: {type(error).__name__}")
-                self.engine.note_error(str(error))
-            finally:
-                self._disarm_load_guard()
+            # Load the model here - outside _run() and under the load guard - so
+            # the 120 s deadline measures the blocking load only. See
+            # _load_model_guarded().
+            load_error = None
+            if not self.engine.loaded and (warm or (job is not None and not job.cancelled.is_set())):
+                load_error = self._load_model_guarded("warm" if warm else "speak")
+
             if job is not None:
-                self._arm_load_guard()
-                try:
-                    self._run(job)
-                except Exception as error:  # noqa: BLE001 - worker must survive
-                    log(f"job crashed request_id={job.request_id}: {type(error).__name__}")
-                    traceback.print_exc(file=sys.stderr)
-                    self._finish(job, error_frame(job.request_id, "SYNTH_FAILED", "Lỗi không mong đợi khi tổng hợp giọng đọc."))
-                finally:
-                    self._disarm_load_guard()
+                if load_error is not None and not job.cancelled.is_set():
+                    # The load already failed under the guard: report it for this
+                    # request instead of letting _run() retry the same load.
+                    log(f"job load failed request_id={job.request_id} code={load_error.code}")
+                    self._finish(job, error_frame(job.request_id, load_error.code, load_error.message))
+                else:
+                    try:
+                        self._run(job)
+                    except Exception as error:  # noqa: BLE001 - worker must survive
+                        log(f"job crashed request_id={job.request_id}: {type(error).__name__}")
+                        traceback.print_exc(file=sys.stderr)
+                        self._finish(job, error_frame(job.request_id, "SYNTH_FAILED", "Lỗi không mong đợi khi tổng hợp giọng đọc."))
+                    finally:
+                        # Nothing arms the load guard around synthesis any more;
+                        # the unconditional disarm stays as a safety net so a
+                        # future caller cannot leave a stale 120 s killer behind.
+                        self._disarm_load_guard()
             with self._cv:
                 if self._current is job:
                     self._current = None
@@ -517,6 +520,38 @@ class Host:
         except Exception:  # noqa: BLE001
             pass
         os._exit(code)
+
+    def _load_model_guarded(self, reason: str) -> EngineError | None:
+        """Load the model with ``LOAD_GUARD_S`` covering the load and nothing else.
+
+        Called by the worker *before* ``_run()``. This split matters: the guard
+        used to wrap the whole job, so a cold ``speak`` measured the model load
+        **plus every sentence** against one 120 s budget - at the 20 000-char cap
+        (~222 sentences) a slower machine exited mid-read with a false
+        "model load exceeded" log and a host-crash fallback in the browser.
+
+        A genuinely wedged load still exits here at ``LOAD_GUARD_S``; a load that
+        returns - successful or failed - disarms in ``finally`` and leaves a live
+        host, and each later sentence is bounded by ``SENTENCE_TIMEOUT_S``.
+        Returns the caught ``EngineError`` (None on success) so the caller can
+        report it on the request that triggered the load.
+        """
+        self._arm_load_guard()
+        started = time.time()
+        try:
+            log(f"{reason}: loading model in worker")
+            self.engine.load()
+            return None
+        except EngineError as error:
+            log(f"{reason}: model load failed code={error.code} after {time.time() - started:.2f}s")
+            self.engine.note_error(error.message)
+            return error
+        except Exception as error:  # noqa: BLE001 - never kill the worker
+            log(f"{reason}: model load crashed {type(error).__name__} after {time.time() - started:.2f}s")
+            self.engine.note_error(str(error))
+            return EngineError("MODEL_MISSING", f"Không nạp được model VieNeu: {error}")
+        finally:
+            self._disarm_load_guard()
 
     def _arm_load_guard(self) -> None:
         """A wedged model load cannot be undone in-process: exit and let the browser respawn."""
