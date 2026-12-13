@@ -61,10 +61,11 @@
   chrome.storage.onChanged.addListener(onStorageChanged);
   listeners.push([chrome.storage.onChanged, 'onChanged', onStorageChanged]);
 
-  // Chrome closes the native host when the service worker / offscreen document
-  // goes idle (~30 s after audio stops). Warming while the user is still
-  // selecting text means the Read click usually finds the host (and its 581 MB
-  // model) already loading, instead of paying the cold start.
+  // The audio document can be closed by Chrome; the host and its ~600–900 MB
+  // stay warm while preload is on because the service worker holds the native
+  // port. Warming while the user is still selecting text means the Read click
+  // usually finds the host (and its loaded model) already warm, instead of
+  // paying the cold start.
   //
   // Literal type instead of MSG.WARM: content scripts are not ES modules and
   // cannot import lib/constants.js ('tts/warm' is the value defined there).

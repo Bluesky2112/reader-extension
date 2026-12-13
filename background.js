@@ -34,9 +34,11 @@ const EXTENSION_ROOT = chrome.runtime.getURL('');
 // The offscreen document <-> service worker keep-alive port (see the header).
 const KEEPALIVE_PORT = 'readaloud-keepalive';
 // One tiny JSON frame every 20 s while a warm host port is open: a `status`
-// round-trip proves the process still answers. The native port, not this timer,
-// is what keeps the worker alive; the timer keeps a silent host from being
-// mistaken for a healthy one and keeps the worker's idle timer moving.
+// round-trip proves the process still answers. The probe carries the same
+// PING_TIMEOUT_MS deadline as the connect ping, so a host that accepted the port
+// and then wedged is replaced by the reconnect backoff instead of sitting there
+// looking warm. The native port, not this timer, is what keeps the worker alive;
+// the UI's 35 s watchdog is only the last resort.
 const HOST_PROBE_MS = 20_000;
 
 // Voice ids that only ever existed in the removed Piper engine. A stored
@@ -75,6 +77,10 @@ let audioKeepAliveRequested = false;
 
 const native = {
   port: null,
+  // Set immediately before a disconnect we asked for (preload off, engine
+  // system): disconnecting on purpose must not look like a crash to
+  // onHostDisconnect(), which would relay `host disconnected` and reconnect.
+  intentionalShutdown: false,
   state: 'idle', // idle | connecting | warming | ready | unavailable
   protocol: null,
   modelLoaded: false,
@@ -155,6 +161,7 @@ function ensurePort() {
   native.protocol = null;
   native.lastError = null;
   native.modelLoaded = false;
+  native.intentionalShutdown = false;
 
   port.onMessage.addListener(onHostFrame);
   port.onDisconnect.addListener(onHostDisconnect);
@@ -186,6 +193,7 @@ function markUnavailable(reason) {
   native.lastError = reason || 'native-unavailable';
   native.modelLoaded = false;
   native.protocol = null;
+  native.intentionalShutdown = false;
   clearReconnect();
   clearPingWatchdog();
 
@@ -217,6 +225,17 @@ function onHostDisconnect() {
   native.port = null;
   native.modelLoaded = false;
   native.protocol = null;
+
+  // Consume the flag first. A disconnect we asked for is not a crash: no
+  // `host disconnected` relay, no HOST_CRASHED frame, no backoff. A "not
+  // found"/"forbidden" error still falls through: the host really is missing.
+  const intentional = native.intentionalShutdown;
+  native.intentionalShutdown = false;
+  if (intentional && !isNativeUnavailableError(message)) {
+    clearReconnect();
+    native.state = 'idle';
+    return;
+  }
 
   if (isNativeUnavailableError(message)) {
     // "not found" / "forbidden": the host is not installed (or the extension id
@@ -273,12 +292,12 @@ function onHostFrame(message) {
   if (!message || typeof message !== 'object') return;
 
   // Any well-formed frame - including a protocol error - proves the host
-  // process is alive, so the reconnect budget starts over here and nowhere else.
+  // process is alive: the reconnect budget starts over and any outstanding ping
+  // or `status` probe deadline is satisfied. Only a silent port trips it.
   native.attempts = 0;
+  clearPingWatchdog();
 
   if (message.type === 'pong') {
-    // The host answered: this port is alive, so the ping deadline is done.
-    clearPingWatchdog();
     if (message.protocol !== PROTOCOL) {
       native.lastError = `Host giao thức ${message.protocol}, extension cần ${PROTOCOL}`;
       relayEvent({
@@ -334,8 +353,11 @@ function onHostError(message) {
   const code = message.error?.code || 'SYNTH_FAILED';
   const text = message.error?.message || 'Bộ đọc VieNeu gặp lỗi.';
   // Never swallow a host error: the request id and the code are what make a
-  // reported bug diagnosable from the worker console.
-  console.error('[tts] host error', message.request_id || '(none)', code, text);
+  // reported bug diagnosable from the worker console. CANCELLED is the answer to
+  // a stop we asked for, so logging it would bury the real failures.
+  if (code !== 'CANCELLED') {
+    console.error('[tts] host error', message.request_id || '(none)', code, text);
+  }
 
   if (message.request_id && message.request_id === native.activeRequest) native.activeRequest = null;
 
@@ -486,8 +508,12 @@ function relayEvent(event) {
 function disconnectHost() {
   clearReconnect();
   clearPingWatchdog();
+  const port = native.port;
+  // Flag it before disconnecting: `disconnect()` fires onHostDisconnect()
+  // asynchronously, and that handler must recognise this as deliberate.
+  native.intentionalShutdown = Boolean(port);
   try {
-    native.port?.disconnect();
+    port?.disconnect();
   } catch {
     // already gone
   }
@@ -505,12 +531,15 @@ function disconnectHost() {
 }
 
 /**
- * Ask the offscreen document to start its inaudible keep-alive tone (a comfort
- * measure: it keeps the document around for a follow-up read, it does not keep
- * the host warm). It reads the preload setting from the snapshot
- * forwardToEngine attaches. Guarded: the offscreen handleWarm() itself calls
- * back with NATIVE_WARM -> warmEngine(), and without this flag the two would
- * ping-pong forever.
+ * Ask the offscreen document to start its inaudible keep-alive tone. The tone is
+ * opportunistic/legacy and measured NOT to hold the offscreen document open
+ * (Chrome still closes it ~30 s after the last sound) nor the host: the native
+ * port is what keeps the host and its model warm. Starting the tone only leaves
+ * the audio graph of a document that is still alive warm, which is why it is
+ * best-effort. It reads the preload setting from the snapshot forwardToEngine
+ * attaches. Guarded: the offscreen handleWarm() itself calls back with
+ * NATIVE_WARM -> warmEngine(), and without this flag the two would ping-pong
+ * forever.
  */
 async function startAudioKeepAlive() {
   if (audioKeepAliveRequested) return;
@@ -555,9 +584,9 @@ async function warmEngine() {
     };
   }
 
-  // The tone still helps while this document exists (a second read reuses the
-  // document instead of paying document creation), but it is NOT what keeps the
-  // host warm: the native port does that, with or without an audio document.
+  // The tone is opportunistic/legacy and measured not to hold the offscreen
+  // document or the host (the native port keeps the host); it only leaves the
+  // audio graph of a document that happens to still be alive warm.
   startAudioKeepAlive();
 
   if (!native.voiceCache) postHost({ type: 'list_voices', request_id: newRequestId() });
@@ -724,6 +753,11 @@ async function migrateSettings() {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== 'object') return false;
 
+  // Events are relayed and HELLO warms the host: both are worker-internal. A
+  // content script always reports the tab it comes from, and it must never be
+  // able to inject playback events or make the worker warm the host.
+  if ((message.type === MSG.EVENT || message.type === MSG.HELLO) && sender?.tab) return false;
+
   if (message.target === TARGET.BACKGROUND && message.type === MSG.EVENT) {
     relayEvent(message.event);
     return false;
@@ -732,7 +766,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // The offscreen document announces that its listener is registered; answer
   // by making sure it exists (already true) and warming the native host.
   if (message.target === TARGET.BACKGROUND && message.type === MSG.HELLO) {
-    warmEngine();
+    warmEngine().catch(() => {});
     return false;
   }
 
@@ -801,7 +835,12 @@ function stopHostProbe() {
 function startHostProbe() {
   if (hostProbeTimer) return;
   hostProbeTimer = setInterval(() => {
-    if (!native.port) return; // never spawn the host from the timer
+    const port = native.port;
+    if (!port) return; // never spawn the host from the timer
+    // The probe is a liveness check, so it carries the same deadline as the
+    // connect ping: a host that stopped answering gets its port dropped (and is
+    // then replaced by onHostDisconnect's backoff) instead of looking warm.
+    armPingWatchdog(port);
     postHost({ type: 'status', request_id: newRequestId() });
   }, HOST_PROBE_MS);
 }
@@ -837,6 +876,11 @@ async function onAudioDocumentGone() {
     // (preload on) and let the explicit preload:false path free the RAM.
     console.warn('[tts] could not read settings after the audio document closed', error);
   }
+
+  // A new document may have connected while the settings read was in flight
+  // (the user clicked Read again right after the old document closed): that
+  // document is the player now, so `activeRequest` is not dying.
+  if (keepalivePorts.size > 0) return;
 
   // A document that closes mid-read took the player with it. Fail that request on
   // the crashed-host path (stop the host job, relay the failure) instead of
@@ -908,14 +952,14 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
 
   if (!changes.voiceId && !changes.engine && !changes.preload) return;
-  warmEngine();
+  warmEngine().catch(() => {});
 });
 
 async function boot() {
   await migrateSettings();
   const settings = { ...DEFAULTS, ...(await readSettings()) };
   // "Bấm là đọc ngay": load the model with the browser, not with the click.
-  if (settings.preload && settings.engine !== 'system') warmEngine();
+  if (settings.preload && settings.engine !== 'system') warmEngine().catch(() => {});
 }
 
 chrome.runtime.onInstalled.addListener(boot);

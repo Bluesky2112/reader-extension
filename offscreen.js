@@ -28,12 +28,13 @@ import { SpeechPlayer } from './lib/playback.js';
 import { chunkForSpeech } from './lib/text.js';
 import { PROTOCOL, normaliseVoices } from './lib/native.js';
 
-// Chrome closes an idle offscreen document after ~30 s (a near-silent WebAudio
-// loop does not hold it open). That is harmless for the model: the service
-// worker keeps the native port - and therefore the host and its 600-900 MB -
-// alive, so a new document is created on the next read and finds it warm. The
-// tone below only keeps *this* document around so a follow-up read skips the
-// document creation; it is not a lifetime requirement for the host.
+// Chrome closes an idle offscreen document after ~30 s, which is harmless: the
+// service worker keeps the native port - and therefore the host and its
+// 600-900 MB - alive (measured on Edge 159: 35 s idle, `offscreen=0`, no stdin
+// EOF and no model reload; the next read's `first_frame` was 0.66-0.91 s). The
+// 0.00001-gain tone below is opportunistic/legacy: measured, it does NOT hold
+// this document open and it does not hold the host - the native port does. A
+// fresh document is created on the next read and finds the host warm.
 
 const state = {
   active: null,
@@ -293,9 +294,10 @@ function maybeFinish(active) {
   if (player && player.pending > 0) return;
   if (active.inbox.size > 0) return;
 
-  // cancelActive() re-arms the keep-alive tone when preload is on, so this
-  // document survives for the next read. The host itself is kept warm by the
-  // service worker's native port, not by the tone.
+  // cancelActive() re-arms the keep-alive tone when preload is on, which leaves
+  // this document's audio graph warm for a follow-up read. The tone is
+  // opportunistic: measured, it does not hold the document open and the host
+  // itself is kept warm by the service worker's native port.
   cancelActive({ silent: true });
   emit('ended', { engine: 'native', id: active.id, tabId: active.tabId });
 }
@@ -375,12 +377,13 @@ function hostReachable() {
 }
 
 /**
- * Decide the silent tone from the preload setting and the host, instead of
- * stopping it on every cancel. The tone only keeps this document alive (a
- * follow-up read then skips document creation); the host and the loaded model
- * stay warm through the service worker's native port either way. With `preload`
- * off, or no usable host, the tone is dropped so no audio node outlives its
- * purpose.
+ * Decide the silent tone from the preload setting and the host. The tone is
+ * opportunistic/legacy: measured, it does not keep this document alive (Chrome
+ * closes it ~30 s after the last sound either way) and it is not what keeps the
+ * host or the loaded model warm - the service worker's native port does that.
+ * Leaving it running only keeps the audio graph of a still-living document warm,
+ * so a follow-up read here skips graph setup. With `preload` off, or no usable
+ * host, it is dropped so no audio node outlives its purpose.
  */
 function refreshKeepAlive() {
   if (lastSettings.preload === false || native.unavailable || !hostReachable()) {
@@ -760,7 +763,7 @@ async function handleStatus(message) {
 // Wiring
 // ---------------------------------------------------------------------------
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || message.target !== TARGET.OFFSCREEN) return false;
 
   const respond = (promise) => {
@@ -803,7 +806,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     case MSG.VOICES:
       return respond(requestVoices({ ...lastSettings, ...(message.settings || {}) }));
     case MSG.NATIVE_FRAME: {
-      // The service worker owns the native port; every host frame arrives here.
+      // The service worker owns the native port; every host frame arrives here
+      // from it. A content script reports its tab and must never inject frames.
+      if (sender?.tab) {
+        sendResponse({ ok: false, error: 'forbidden' });
+        return false;
+      }
       // The `seq` inbox / decode chain inside onHostMessage() is unchanged.
       onHostMessage(message.frame);
       sendResponse({ ok: true });

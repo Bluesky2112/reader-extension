@@ -5,8 +5,9 @@
   <title>Read Aloud Lite - audio host</title>
 </head>
 <body>
-  <!-- No UI. This document exists only to own the AudioContext, the native
-       messaging host port and the operating-system speech fallback. -->
+  <!-- No UI. This document exists only to own the AudioContext, the playback
+       queue and the operating-system speech fallback. The native messaging port
+       lives in the service worker: offscreen documents cannot open one. -->
   <script type="module" src="offscreen.js"></script>
 </body>
 </html>

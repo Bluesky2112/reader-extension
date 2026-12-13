@@ -21,10 +21,11 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
   còn nóng (6,2 s lần đầu), âm đầu tiên **0,38 s** khi host đã ấm, 1,4–3,0 s nếu chính cú
   bấm phải trả giá nạp model; câu đã đọc lại ~5 ms (cache LRU).
 - **Nạp sẵn khi mở trình duyệt** (bật/tắt trong popup): port native nằm trong service worker và
-  host + model được warm ngay; port native giữ SW + host sống. Đo thật trên Edge 159 (headed và
-  headless): Chrome vẫn đóng offscreen document ~30 s sau lần phát âm cuối (`offscreen=0`), nhưng
-  host/model **vẫn sống** (không EOF, không nạp lại); lần đọc sau dùng model ấm, `first_frame` 0,25–0,85 s (E2E UUID runs)
-  thay vì 1,4–3,0 s. Tắt preload thì host bị ngắt ngay và model chỉ nạp ở lần đọc đầu.
+  host + model được warm ngay; chính port native giữ SW + host sống, còn offscreen document là
+  dùng-rồi-bỏ. Đo thật trên Edge 159 (headed và headless): sau **35 s idle** Chrome đóng offscreen
+  document (`offscreen=0`) nhưng host/model **vẫn sống** (không `stdin EOF`, không nạp lại); lần đọc
+  kế tiếp có `first_frame` **0,66–0,91 s** (0,25–0,85 s ở các E2E run trước) thay vì 1,4–3,0 s.
+  Tắt preload thì host nhận EOF ngay, không tự spawn lại, và lần đọc sau nạp nguội.
 - **Ngắt nghỉ đúng dấu câu**: host chèn khoảng lặng thật vào PCM — phẩy/mệnh đề 150 ms,
   kết câu 420 ms, hết đoạn 600 ms — và vẫn giữ nguyên dấu câu cho model.
 - **Dự phòng giọng hệ điều hành**: host chưa cài, `MODEL_MISSING`/`VOICES_MISSING`/
@@ -83,11 +84,12 @@ frame host chỉ được chuyển cho offscreen document (không bao giờ cho 
 
 Để service worker không bị đóng sau ~30 s rảnh, port native trong service worker giữ SW + host
 sống (Chrome 105+); offscreen document giữ thêm port `readaloud-keepalive` và gửi message nhỏ mỗi
-20 s (một port im lặng không đủ trên Edge 159). **Đo thật (Edge 159, headless, 2026-12-13):**
-Chrome vẫn đóng offscreen document ~30 s sau lần phát âm cuối (`offscreen=0`), nhưng host/model
-**vẫn sống** (không `stdin EOF`, không nạp lại); lần đọc kế tiếp tạo lại offscreen và dùng model
-ấm — `first_frame` 0,25–0,85 s (E2E UUID runs) thay vì 1,4–3,0 s. Preload tắt thì host bị ngắt ngay (EOF) và lần đọc
-sau nạp nguội.
+20 s (một port im lặng không đủ trên Edge 159). Mỗi 20 s service worker còn gửi một frame `status`
+tới host kèm deadline `ping`, nên một host treo bị phát hiện và thay bằng backoff thay vì "trông
+ấm". **Đo thật (Edge 159, headless, 2026-12-13, probe 35 s idle):** Chrome đóng offscreen document
+(`offscreen=0`) nhưng host/model **vẫn sống** (không `stdin EOF`, không nạp lại); lần đọc kế tiếp
+tạo lại offscreen và dùng model ấm — `first_frame` 0,66–0,91 s thay vì 1,4–3,0 s. Preload tắt thì
+host nhận EOF ngay, không spawn lại, và lần đọc sau nạp nguội.
 
 ## Phát triển
 
