@@ -17,7 +17,7 @@ dưới đây là **đo thật** trên máy này (Windows, Edge, CPU 4 luồng O
 | Nơi chạy | WASM trong offscreen document (tải model vào OPFS) | tiến trình Python riêng, đúng stack người dùng đã có |
 
 Người dùng đã có sẵn stack VieNeu (vieneu 3.8.5 + onnxruntime 1.32.0, model
-`F:\source\reup\client\models\vieneu`, 25 giọng trong
+trong một HF-cache cục bộ (`-ModelDir` / `READALOUD_MODEL` / `HF_HOME`), 25 giọng trong
 `%APPDATA%\CVSS\voices\voices.json`). Yêu cầu là **đúng 25 giọng đó**, mặc định
 `Adam bựa`, offline. Piper không đáp ứng được về số giọng và chất lượng, và việc
 nhồi thêm model vào extension chỉ làm nặng bản cài.

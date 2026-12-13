@@ -3,27 +3,32 @@
 Python side of the extension: a **native messaging host** that speaks the Chrome
 stdio protocol on one side and drives the user's own local VieNeu stack on the
 other. Nothing here is imported by the extension; `install.ps1` copies this
-folder to `%LOCALAPPDATA%\ReadAloudLite\host` and registers the native manifest.
+folder to `%LOCALAPPDATA%\ReadAloudLite\host`, **generates** `launcher.cmd` from
+the paths it detected, and registers the native manifest.
 
 | File | Purpose |
 |---|---|
 | `host.py` | stdio loop: 4-byte LE length + UTF-8 JSON, threaded router, log, watchdog |
 | `tts_engine.py` | lazy VieNeu load, 25-voice catalogue, sentence split, PCM → WAV, LRU cache |
 | `_smoke.py` | standalone synthesis (no protocol) → `%TEMP%\t2s_smoke.wav` |
-| `launcher.cmd` | what Chrome/Edge actually spawn (absolute venv python, UTF-8, offline env) |
+| `launcher.cmd` | **not in the repo** (`.gitignore`): `install.ps1` generates it at install time with the detected python, model, voices, UTF-8 and offline env |
 | `manifest.template.json` | native host manifest sample; `install.ps1` writes the real manifest inline (no template read) |
 | `install.ps1` / `uninstall.ps1` | idempotent install / reversible removal (`HKCU`, no admin) |
 | `requirements.txt` | packages the user's TTS venv must already have |
 
 ## Requirements
 
-| Item | This machine |
-|---|---|
-| Python | `F:\source\reup\client\.venvs\tts\Scripts\python.exe` (3.11.18, 64-bit) |
-| Packages | `vieneu 3.8.5`, `onnxruntime 1.32.0`, `soundfile 0.14.0`, `librosa 0.11.0` |
-| Model | `F:\source\reup\client\models\vieneu` (HF-cache layout, ~581 MB, `hub\` inside) |
-| Voices | `%APPDATA%\CVSS\voices\voices.json` (schema 2, 25 names, default `Adam bựa`) |
-| Rights | write access to `HKCU` — **no admin required** |
+Nothing is hardcoded: `install.ps1` detects each path on the machine it runs on.
+Pass `-PythonPath`, `-ModelDir`, `-VoicesFile` (or set `READALOUD_PY`,
+`READALOUD_MODEL`, `READALOUD_VOICES`) to override.
+
+| Item | Detection order | Notes |
+|---|---|---|
+| Python | `-PythonPath` → `READALOUD_PY` → `%LOCALAPPDATA%\ReadAloudLite\venv\Scripts\python.exe` → `python`/`python3` on PATH | 3.11, 64-bit. PATH is the last resort (a dedicated venv wins); only a real `python.exe` is accepted — the 0-byte Microsoft Store alias and `.cmd`/`.bat` shims are skipped. Missing = **hard error** with `uv venv` + `pip install -r host\requirements.txt` instructions |
+| Packages | `vieneu 3.8.5`, `onnxruntime 1.32.0`, `soundfile 0.14.0`, `librosa 0.11.0` | installer warns loudly (never fails) when `site-packages` next to the detected python lacks them — a PATH interpreter gets an explicit "this is not the TTS venv" hint |
+| Model | `-ModelDir` → `READALOUD_MODEL` → `HF_HOME` → `%LOCALAPPDATA%\ReadAloudLite\models` | HF-cache layout, `hub\` inside, ~581 MB. Missing = warning (`MODEL_MISSING`) |
+| Voices | `-VoicesFile` → `READALOUD_VOICES` → `%APPDATA%\CVSS\voices\voices.json` | schema 2, 25 names, default `Adam bựa`. Missing = warning (`VOICES_MISSING`) |
+| Rights | — | write access to `HKCU` — **no admin required** |
 
 The model, `voices.json` and the venv are **never** copied into the repo or the
 extension: the host reads them from disk on every start.
@@ -36,8 +41,8 @@ identically.
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `READALOUD_PY` | interpreter that owns the TTS venv | path above |
-| `READALOUD_MODEL` | folder containing `hub\models--pnnbao-ump--*` | path above |
+| `READALOUD_PY` | interpreter that owns the TTS venv | detected: `-PythonPath` / `READALOUD_PY` / `%LOCALAPPDATA%\ReadAloudLite\venv\Scripts\python.exe` / PATH python |
+| `READALOUD_MODEL` | folder containing `hub\models--pnnbao-ump--*` | detected: `-ModelDir` / `READALOUD_MODEL` / `HF_HOME` / `%LOCALAPPDATA%\ReadAloudLite\models` |
 | `READALOUD_VOICES` | `voices.json` catalogue | `%APPDATA%\CVSS\voices\voices.json` |
 | `HF_HOME` | set to `READALOUD_MODEL` when that folder has `hub\` | derived |
 | `HF_HUB_OFFLINE` / `TRANSFORMERS_OFFLINE` | no network, ever | `1` |
@@ -58,16 +63,27 @@ and calls `infer(text, voice=<id>, max_chars=len(text), apply_watermark=False)`.
 
 ```powershell
 cd projects\reader-extension
-powershell -ExecutionPolicy Bypass -File .\host\install.ps1     # no admin
-powershell -ExecutionPolicy Bypass -File .\host\uninstall.ps1   # removes keys + %LOCALAPPDATA%\ReadAloudLite
+powershell -ExecutionPolicy Bypass -File .\host\install.ps1              # auto-detect, no admin
+powershell -ExecutionPolicy Bypass -File .\host\install.ps1 -WhatIf      # print only, change nothing
+powershell -ExecutionPolicy Bypass -File .\host\uninstall.ps1            # removes keys + %LOCALAPPDATA%\ReadAloudLite
+```
+
+On a machine whose paths differ, pass them instead of editing generated files:
+
+```powershell
+.\host\install.ps1 -PythonPath 'C:\venvs\tts\Scripts\python.exe' -ModelDir 'D:\hf\vieneu'
 ```
 
 `install.ps1` derives the extension ID from the `key` in `manifest.json`
-(SHA-256 of the DER key, first 16 bytes → a–p), copies the host, writes
+(SHA-256 of the DER key, first 16 bytes → a–p), copies the host, **generates
+`launcher.cmd`** from the resolved paths (the repo ships no launcher: it is
+`.gitignore`d), writes
 `%LOCALAPPDATA%\ReadAloudLite\native\com.readaloudlite.host.json` (no BOM) and
 sets `(Default)` of `HKCU\Software\{Google\Chrome|Microsoft\Edge|Chromium|BraveSoftware\Brave-Browser}\NativeMessagingHosts\com.readaloudlite.host`
-to that JSON path. It takes `-PythonPath`, `-ModelDir`, `-VoicesFile` for other
-machines.
+to that JSON path. Re-running it upgrades in place and regenerates the launcher.
+`-InstallDir` (default `%LOCALAPPDATA%\ReadAloudLite`) installs side by side;
+pass the same one to `uninstall.ps1` (add `-Force` there when the folder is
+outside `%LOCALAPPDATA%`, e.g. a portable install on another drive).
 
 ## Protocol
 
@@ -157,9 +173,11 @@ rate is **not** part of the key: the extension applies speed with
 ## Verify by hand
 
 ```powershell
-# 1. Synthesis only (no protocol)
+# 1. Synthesis only (no protocol): same interpreter the launcher uses
+#    (the venv that satisfies host\requirements.txt)
 $env:PYTHONUTF8 = "1"
-& "F:\source\reup\client\.venvs\tts\Scripts\python.exe" host\_smoke.py
+$py = (Select-String "$env:LOCALAPPDATA\ReadAloudLite\host\launcher.cmd" -Pattern 'set "READALOUD_PY=(.+)"').Matches[0].Groups[1].Value
+& $py host\_smoke.py
 # → %TEMP%\t2s_smoke.wav (48 kHz, 16-bit mono)
 
 # 2. Full host, driven by the browser
