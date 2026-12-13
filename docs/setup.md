@@ -38,7 +38,8 @@ Kiểm tra nhanh runtime trước khi cài (một lần):
 
 ```powershell
 $env:PYTHONUTF8 = "1"
-& "%READALOUD_PY% (venv TTS; auto-detect: -PythonPath → READALOUD_PY → %LOCALAPPDATA%\ReadAloudLite\venv → PATH python)" -c `
+$py = if ($env:READALOUD_PY) { $env:READALOUD_PY } else { (Get-Command python -CommandType Application).Source }
+& $py -c `
   "import importlib.metadata as m; print(m.version('vieneu'))"
 ```
 
@@ -119,7 +120,8 @@ Nếu muốn kiểm tra phần tổng hợp mà không cần trình duyệt:
 
 ```powershell
 $env:PYTHONUTF8 = "1"
-& "%READALOUD_PY% (venv TTS; auto-detect: -PythonPath → READALOUD_PY → %LOCALAPPDATA%\ReadAloudLite\venv → PATH python)" host\_smoke.py
+$py = if ($env:READALOUD_PY) { $env:READALOUD_PY } else { (Get-Command python -CommandType Application).Source }
+& $py host\_smoke.py
 # → %TEMP%\t2s_smoke.wav (48 kHz, 16-bit mono)
 ```
 
