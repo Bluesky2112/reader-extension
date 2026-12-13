@@ -93,14 +93,19 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // host process client: 4-byte LE length + UTF-8 JSON, both directions
 // ---------------------------------------------------------------------------
 
-function startHost() {
-  const useLauncher = existsSync(LAUNCHER);
+function startHost(options = {}) {
+  const model = options.model ?? MODEL;
+  // launcher.cmd unconditionally `set`s READALOUD_MODEL, so it would overwrite
+  // an env override; a test that points the host at another model must spawn
+  // the venv python directly (the same fallback path used when the launcher is
+  // absent) to keep the env variable authoritative.
+  const useLauncher = existsSync(LAUNCHER) && model === MODEL;
   const env = {
     ...process.env,
     PYTHONUTF8: '1',
     PYTHONIOENCODING: 'utf-8',
     PYTHONNOUSERSITE: '1',
-    READALOUD_MODEL: MODEL,
+    READALOUD_MODEL: model,
     READALOUD_VOICES: VOICES,
   };
   const child = useLauncher
@@ -252,6 +257,20 @@ const near = (actual, expected, tolerance, label) =>
     Math.abs(actual - expected) <= tolerance,
     `${label}: expected ${expected}±${tolerance} ms, got ${actual.toFixed(1)} ms`,
   );
+
+// ---------------------------------------------------------------------------
+// host.py source inspection: the load guard's scope
+// ---------------------------------------------------------------------------
+
+/** Source of `    def <name>(...)` in a class body, up to the next def/class line. */
+function pythonMethod(source, name) {
+  const lines = source.split(/\r?\n/u);
+  const start = lines.findIndex((line) => new RegExp(`^ {4}def ${name}\\(`, 'u').test(line));
+  if (start < 0) return null;
+  let end = start + 1;
+  while (end < lines.length && !/^ {0,4}(def |class |\S)/u.test(lines[end])) end += 1;
+  return lines.slice(start, end).join('\n');
+}
 
 // ---------------------------------------------------------------------------
 // protocol: ping, list_voices, log
@@ -460,4 +479,108 @@ test('real host: stop acknowledges in < 300 ms and cancels the in-flight speak',
   } finally {
     if (!host.exited) host.child.kill();
   }
+});
+
+// ---------------------------------------------------------------------------
+// load guard: a failed load must leave a live, model-less host (no 120 s wait)
+// ---------------------------------------------------------------------------
+
+test('real host: a missing model answers MODEL_MISSING and the host stays alive', { skip: SKIP }, async () => {
+  const before = logSize();
+  // A path that cannot exist: the engine fails its isdir check immediately, so
+  // the guarded load returns in milliseconds - no 120 s wait, no false timer.
+  const absentModel = path.join(HOST_DIR, 'no-such-model-dir-for-tests');
+  const host = startHost({ model: absentModel });
+  try {
+    const warmSent = Date.now();
+    const warm = await host.request({ type: 'warm', request_id: 'warm-bad-model' }, 15_000);
+    const warmMs = Date.now() - warmSent;
+    assert.equal(warm.ok, true, 'warm must still acknowledge immediately');
+    assert.notEqual(warm.model_loaded, true, 'warm must not claim a model it cannot load');
+    assert.equal(warm.model_loading, true);
+    assert.ok(warmMs < 5_000, `warm ack took ${warmMs} ms; the load must not block the reply`);
+
+    // The worker's guarded load fails; the request must hear MODEL_MISSING
+    // instead of a SYNTH_FAILED crash or a silent hang.
+    const failed = await host.request(
+      { type: 'speak', request_id: 'speak-bad-model', text: 'Xin chào, đây là câu thử.', voice_id: 'Adam bựa', speed: 1.0 },
+      30_000,
+    );
+    assert.equal(failed.ok, false, `speak must fail loudly: ${JSON.stringify(failed)}`);
+    assert.equal(failed.request_id, 'speak-bad-model');
+    assert.equal(failed.error?.code, 'MODEL_MISSING', `expected MODEL_MISSING, got ${JSON.stringify(failed.error)}`);
+
+    // B1 behaviour: a failed load disarms the guard - the host must survive
+    // well past the moment a stale timer would matter and keep answering.
+    await sleep(2_100);
+    assert.equal(host.exited, null, `host exited after a failed load: ${JSON.stringify(host.exited)}; stderr: ${host.stderr.slice(-500)}`);
+
+    const status = await host.request({ type: 'status', request_id: 'status-bad-model' }, 10_000);
+    assert.equal(status.ok, true);
+    assert.equal(status.model_loaded, false, 'a failed load leaves model_loaded false');
+    assert.equal(status.model_loading, false, 'a failed load must clear the loading flag');
+
+    const pong = await host.request({ type: 'ping', request_id: 'ping-bad-model' }, 5_000);
+    assert.equal(pong.ok, true);
+    assert.equal(pong.type, 'pong');
+
+    const exit = await host.close();
+    assert.equal(exit.code, 0, 'EOF after a failed load must still exit 0');
+
+    const appended = logSince(before);
+    assert.match(appended, /model load failed code=MODEL_MISSING/u, 'the failed load must be logged with its code');
+    assert.doesNotMatch(appended, /model load exceeded/u, 'a load that failed early must never trip the 120 s guard');
+  } finally {
+    if (!host.exited) host.child.kill();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// load guard scope: static proof that the timer covers the load, not the job
+// ---------------------------------------------------------------------------
+
+test('host.py: the load guard wraps engine.load() only, never _run(job)', () => {
+  const source = readFileSync(HOST_PY, 'utf8');
+  const loadGuarded = pythonMethod(source, '_load_model_guarded');
+  const worker = pythonMethod(source, '_worker');
+  const run = pythonMethod(source, '_run');
+
+  assert.ok(loadGuarded, 'host.py must define Host._load_model_guarded');
+  assert.ok(worker, 'host.py must define Host._worker');
+  assert.ok(run, 'host.py must define Host._run');
+
+  // The guard is armed inside the load helper, before the blocking load call,
+  // and disarmed in a finally after it.
+  const armAt = loadGuarded.indexOf('self._arm_load_guard()');
+  const loadAt = loadGuarded.indexOf('self.engine.load()');
+  const disarmAt = loadGuarded.lastIndexOf('self._disarm_load_guard()');
+  assert.ok(armAt >= 0, '_load_model_guarded must arm the load guard');
+  assert.ok(loadAt > armAt, '_load_model_guarded must arm the guard before engine.load()');
+  assert.ok(disarmAt > loadAt, '_load_model_guarded must disarm the guard after engine.load()');
+  assert.match(
+    loadGuarded,
+    /finally:\s*\n\s*self\._disarm_load_guard\(\)/u,
+    'the load guard must be disarmed in a finally so a failed load cannot leave a stale killer',
+  );
+
+  // Exactly one call site: the load path. If a second one ever wraps the job,
+  // the 120 s deadline silently covers synthesis again (the regression this
+  // test exists for).
+  const callSites = source.match(/self\._arm_load_guard\(\)/gu) || [];
+  assert.equal(callSites.length, 1, `expected exactly one _arm_load_guard() call, found ${callSites.length}`);
+  assert.ok(loadGuarded.includes('self._arm_load_guard()'), 'the only _arm_load_guard() call must live in _load_model_guarded');
+
+  // The worker loads first, then runs the job - and never arms the load guard
+  // around the job itself.
+  const guardedLoadAt = worker.indexOf('self._load_model_guarded(');
+  const runAt = worker.indexOf('self._run(job)');
+  assert.ok(guardedLoadAt >= 0, '_worker must perform the load through _load_model_guarded()');
+  assert.ok(runAt > guardedLoadAt, '_worker must load before it runs the job');
+  assert.ok(!worker.includes('_arm_load_guard('), '_worker must not arm the load guard around the job');
+  assert.ok(!run.includes('_arm_load_guard('), '_run(job) must not be wrapped by the load guard');
+  assert.ok(!run.includes('_on_load_timeout'), '_run(job) must not be able to trip the load guard');
+
+  // The two budgets stay distinct: load guard vs per-sentence deadline.
+  assert.match(source, /^LOAD_GUARD_S = 120\.0$/mu);
+  assert.match(source, /^SENTENCE_TIMEOUT_S = 120\.0$/mu);
 });
