@@ -39,9 +39,12 @@ content.js  →  background.js  →  offscreen.js (AudioContext + hàng đợi)
 ## Cài đặt
 
 ```powershell
-# 1. Kiểm tra runtime (một lần)
+# 1. Kiểm tra runtime (một lần) — interpreter mà installer sẽ dò:
+#    -PythonPath / $env:READALOUD_PY / venv mặc định / python trên PATH
+#    (venv riêng luôn được ưu tiên trước PATH)
 $env:PYTHONUTF8 = "1"
-& "F:\source\reup\client\.venvs\tts\Scripts\python.exe" -c `
+$py = if ($env:READALOUD_PY) { $env:READALOUD_PY } else { (Get-Command python -CommandType Application).Source }
+& $py -c `
   "import importlib.metadata as m; print(m.version('vieneu'))"
 
 # 2. Cài host: copy vào %LOCALAPPDATA%, ghi manifest + registry HKCU

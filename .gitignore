@@ -7,6 +7,10 @@ data/
 .env.*
 *.log
 
+# Generated per machine by host/install.ps1 (absolute python/model/voices paths):
+# a committed launcher.cmd would be wrong on every other machine.
+host/launcher.cmd
+
 __pycache__/
 *.pyc
 .venvs/

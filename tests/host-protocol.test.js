@@ -1,6 +1,10 @@
-// Integration test for the REAL native host (host/host.py), spawned exactly the
-// way the browser spawns it: `cmd /c host/launcher.cmd` (falling back to the
-// venv python when the launcher is absent). No mocks, no model stubs.
+// Integration test for the REAL native host (host/host.py) with no mocks and no
+// model stubs. The interpreter/model/voices come from the launcher that
+// host/install.ps1 generated for THIS machine (that is what Chrome spawns),
+// falling back to the documented environment overrides and then a bare python
+// on PATH. Nothing machine-specific is hardcoded here, and the repo's host.py
+// (the working tree) is always the code under test - the installed launcher
+// only contributes the resolved paths.
 //
 // What this pins that unit tests cannot:
 //   * the stdio framing works on a real Windows pipe (binary mode, UTF-8);
@@ -14,8 +18,9 @@
 //   * stdin EOF exits 0 immediately;
 //   * the log records `prewarm imports ok` and never the spoken text.
 //
-// It skips cleanly (and only) when the venv, model, voices or a Windows host are
-// genuinely absent, so the repo stays runnable on a machine without the model.
+// It skips cleanly (and only) when the host is not installed and no
+// interpreter, model or voices are reachable, so the repo stays runnable on a
+// machine without the model.
 // Budget on this machine: ~2 s model load (OS cache warm) + ~2 s of audio per
 // scenario, i.e. well under 120 s.
 
@@ -29,10 +34,9 @@ import path from 'node:path';
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const HOST_DIR = path.join(ROOT, 'host');
 const HOST_PY = path.join(HOST_DIR, 'host.py');
-const LAUNCHER = path.join(HOST_DIR, 'launcher.cmd');
 
-const DEFAULT_PY = 'F:\\source\\reup\\client\\.venvs\\tts\\Scripts\\python.exe';
-const DEFAULT_MODEL = 'F:\\source\\reup\\client\\models\\vieneu';
+/** Launcher written by host/install.ps1 (the repo itself ships none). */
+const LAUNCHER = path.join(process.env.LOCALAPPDATA || '', 'ReadAloudLite', 'host', 'launcher.cmd');
 
 /** `set "NAME=VALUE"` pairs from launcher.cmd (the installer's source of truth). */
 function launcherValues() {
@@ -51,22 +55,49 @@ function launcherValues() {
   return values;
 }
 
+/**
+ * First real python.exe on PATH. The Microsoft Store "app execution alias" is a
+ * 0-byte stub that opens the Store, so a non-empty file is required.
+ */
+function findPythonOnPath() {
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    for (const name of ['python.exe', 'python3.exe']) {
+      const candidate = path.join(dir, name);
+      try {
+        if (statSync(candidate).isFile() && statSync(candidate).size > 0) return candidate;
+      } catch {
+        // not in this directory: keep looking
+      }
+    }
+  }
+  return null;
+}
+
 const launcher = launcherValues();
-const PYTHON = process.env.READALOUD_PY || launcher.READALOUD_PY || DEFAULT_PY;
-const MODEL = process.env.READALOUD_MODEL || launcher.READALOUD_MODEL || DEFAULT_MODEL;
+// Same order as host/install.ps1: installed launcher -> documented env override
+// -> PATH. No per-machine default is baked into this file.
+const PYTHON = process.env.READALOUD_PY || launcher.READALOUD_PY || findPythonOnPath();
+const MODEL = process.env.READALOUD_MODEL || launcher.READALOUD_MODEL || '';
 const VOICES =
   process.env.READALOUD_VOICES ||
   launcher.READALOUD_VOICES ||
-  path.join(process.env.APPDATA || '', 'CVSS', 'voices', 'voices.json');
+  (process.env.APPDATA ? path.join(process.env.APPDATA, 'CVSS', 'voices', 'voices.json') : '');
 const LOG_PATH = path.join(process.env.LOCALAPPDATA || '', 'ReadAloudLite', 'host.log');
 
 const missing = [];
 if (process.platform !== 'win32') missing.push('the host is Windows-only (msvcrt binary stdio)');
 if (!existsSync(HOST_PY)) missing.push(`missing ${path.relative(ROOT, HOST_PY)}`);
-if (!existsSync(PYTHON)) missing.push(`venv python not found: ${PYTHON}`);
-if (!existsSync(MODEL)) missing.push(`model dir not found: ${MODEL}`);
+if (!PYTHON) {
+  missing.push(`no interpreter: install the host (${LAUNCHER}) or set READALOUD_PY / put python on PATH`);
+} else if (!existsSync(PYTHON)) {
+  missing.push(`interpreter not found: ${PYTHON}`);
+}
+if (!MODEL) missing.push('no model dir: run host/install.ps1 or set READALOUD_MODEL');
+else if (!existsSync(MODEL)) missing.push(`model dir not found: ${MODEL}`);
 else if (!existsSync(path.join(MODEL, 'hub'))) missing.push(`model snapshots not found: ${path.join(MODEL, 'hub')}`);
-if (!existsSync(VOICES)) missing.push(`voices.json not found: ${VOICES}`);
+if (!VOICES) missing.push('no voices.json: run host/install.ps1 or set READALOUD_VOICES');
+else if (!existsSync(VOICES)) missing.push(`voices.json not found: ${VOICES}`);
 const SKIP = missing.length > 0 ? `native host runtime absent: ${missing.join('; ')}` : false;
 
 const logSize = () => {
@@ -95,11 +126,11 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function startHost(options = {}) {
   const model = options.model ?? MODEL;
-  // launcher.cmd unconditionally `set`s READALOUD_MODEL, so it would overwrite
-  // an env override; a test that points the host at another model must spawn
-  // the venv python directly (the same fallback path used when the launcher is
-  // absent) to keep the env variable authoritative.
-  const useLauncher = existsSync(LAUNCHER) && model === MODEL;
+  // Always spawn the repo's host.py through the resolved interpreter: the
+  // installed launcher only supplies paths (its %~dp0 would run the last
+  // installed copy, not the working tree under test). The launcher's `set`
+  // variables are mirrored into the environment instead, so an env override
+  // stays authoritative.
   const env = {
     ...process.env,
     PYTHONUTF8: '1',
@@ -108,19 +139,12 @@ function startHost(options = {}) {
     READALOUD_MODEL: model,
     READALOUD_VOICES: VOICES,
   };
-  const child = useLauncher
-    ? spawn('cmd.exe', ['/d', '/s', '/c', LAUNCHER], {
-        cwd: ROOT,
-        env,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-      })
-    : spawn(PYTHON, ['-u', HOST_PY], {
-        cwd: HOST_DIR,
-        env,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-      });
+  const child = spawn(PYTHON, ['-u', HOST_PY], {
+    cwd: HOST_DIR,
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
 
   const queue = [];
   const waiters = [];

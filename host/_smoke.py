@@ -1,10 +1,13 @@
 """Standalone smoke test for the VieNeu stack used by the native host.
 
-Run it with the *same* interpreter the launcher uses:
+Run it with the *same* interpreter the launcher uses: the venv that satisfies
+``host/requirements.txt`` (vieneu, onnxruntime, soundfile, librosa) - the one
+``install.ps1`` detected, or ``-PythonPath`` / ``READALOUD_PY`` when overriding:
 
     set PYTHONUTF8=1
-    F:\\source\\reup\\client\\.venvs\\tts\\Scripts\\python.exe _smoke.py
+    python _smoke.py
 
+(%READALOUD_PY% works too when the generated launcher already exported it.)
 It loads the model once, synthesises one Vietnamese sentence with the default
 voice and writes %TEMP%\\t2s_smoke.wav (48 kHz, 16-bit mono). It does not touch
 the native messaging protocol - use the driver described in

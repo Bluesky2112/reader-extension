@@ -8,7 +8,7 @@ Tài liệu này là **nguồn sự thật duy nhất** về protocol; phần d�
 
 | Hạng mục | Đã làm |
 |---|---|
-| Code host | `host/` (không phải `install/readaloud-lite/host/`): `host.py`, `tts_engine.py`, `_smoke.py`, `launcher.cmd`, `install.ps1`, `uninstall.ps1`, `manifest.template.json`, `requirements.txt`, `README.md` |
+| Code host | `host/` (không phải `install/readaloud-lite/host/`): `host.py`, `tts_engine.py`, `_smoke.py`, `install.ps1`, `uninstall.ps1`, `manifest.template.json`, `requirements.txt`, `README.md`. **`launcher.cmd` không nằm trong repo** — `install.ps1` sinh ra nó ở `%LOCALAPPDATA%\ReadAloudLite\host\` (đã `gitignore`) |
 | Cắt câu | **90 ký tự**/câu (không phải 120), giữ nguyên dấu câu; soft-split tại dấu cách, không cắt giữa từ |
 | Chặn kích thước | mỗi `audio_b64` **< 800 000 ký tự**; câu nào vượt thì cắt đôi tại dấu cách và tổng hợp từng nửa |
 | Snapshot model | resolve bằng **glob** (`snapshots\*\onnx_update`, codec `snapshots\*`), truyền tường minh `onnx_dir`, `codec_dir`, `backbone_repo`; `HF_HOME` trỏ về thư mục model + `HF_HUB_OFFLINE=1` **do host tự set** (`_prepare_env`), launcher chỉ set lại cho chắc |
@@ -35,9 +35,9 @@ Tài liệu này là **nguồn sự thật duy nhất** về protocol; phần d�
                                                                            │
                   background.js (service worker) → chrome.runtime.connectNative("com.readaloudlite.host")
                        stdio: 4-byte LE length + UTF-8 JSON               ▼
-                  launcher.cmd → python.exe host.py · cắt câu · WAV 16-bit mono 48 kHz · log ra file ▼
-                  vieneu 3.8.5 + onnxruntime 1.32.0 (.venvs\tts)
-                  model F:\source\reup\client\models\vieneu (~581 MB)
+                  launcher.cmd (install.ps1 sinh ra) → python.exe host.py · cắt câu · WAV 16-bit mono 48 kHz · log ra file ▼
+                  vieneu 3.8.5 + onnxruntime 1.32.0 (venv của người dùng — installer tự dò)
+                  model: -ModelDir / READALOUD_MODEL / HF_HOME / %LOCALAPPDATA%\ReadAloudLite\models (~581 MB)
                   voices %APPDATA%\CVSS\voices\voices.json (mặc định "Adam bựa")
 ```
 
@@ -52,20 +52,21 @@ Tài liệu này là **nguồn sự thật duy nhất** về protocol; phần d�
 
 ## 2. Điều kiện tiên quyết
 
-| Hạng mục | Giá trị trên máy này |
+| Hạng mục | Giá trị / cách installer dò (không hardcode) |
 |---|---|
 | OS | Windows 10/11 64-bit (không WSL/ARM32) |
-| Trình duyệt | Chromium **116+**; máy này **chỉ có Edge**: `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe` — **Chrome chưa cài** (§5.5) |
-| Python | `F:\source\reup\client\.venvs\tts\Scripts\python.exe` — **3.11.18** (64-bit), dùng venv có sẵn |
-| Thư viện | `vieneu 3.8.5`, `onnxruntime 1.32.0`, `soundfile 0.14.0`, `librosa 0.11.0` |
-| Model | `F:\source\reup\client\models\vieneu` — **~581 MB** trên đĩa (~600 MB nominal: tokenizer ~88 + backbone ~415 + denoiser ~42 + heads ~52) |
-| Giọng | `%APPDATA%\CVSS\voices\voices.json` — **25 giọng**, schema 2, `model: vieneu-v3-turbo`, mặc định `Adam bựa`, 48 kHz, speed 1.0 |
+| Trình duyệt | Chromium **116+**; máy dev **chỉ có Edge**: `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe` — **Chrome chưa cài** (§5.5) |
+| Python | `-PythonPath` → `$env:READALOUD_PY` → `%LOCALAPPDATA%\ReadAloudLite\venv\Scripts\python.exe` → `python`/`python3` trên PATH; cần **3.11 64-bit** với gói của venv TTS (PATH chỉ là phương án cuối; chỉ nhận `python.exe` thật — alias Microsoft Store 0 byte và shim `.cmd`/`.bat` bị bỏ qua) |
+| Thư viện | `vieneu 3.8.5`, `onnxruntime 1.32.0`, `soundfile 0.14.0`, `librosa 0.11.0` (installer chỉ cảnh báo nếu thiếu) |
+| Model | `-ModelDir` → `$env:READALOUD_MODEL` → `$env:HF_HOME` → `%LOCALAPPDATA%\ReadAloudLite\models` — **~581 MB** trên đĩa (~600 MB nominal: tokenizer ~88 + backbone ~415 + denoiser ~42 + heads ~52) |
+| Giọng | `-VoicesFile` → `$env:READALOUD_VOICES` → `%APPDATA%\CVSS\voices\voices.json` — **25 giọng**, schema 2, `model: vieneu-v3-turbo`, mặc định `Adam bựa`, 48 kHz, speed 1.0 |
 | Dung lượng | **~650 MB** cho `%LOCALAPPDATA%\ReadAloudLite` + model; venv sẵn có ~612 MB (không copy vào gói) |
 | Quyền | ghi `HKCU` — **không cần admin** |
 
 ```powershell
 $env:PYTHONUTF8 = "1"
-$Py = "F:\source\reup\client\.venvs\tts\Scripts\python.exe"
+# installer tự dò; nếu muốn ép một venv cụ thể:
+$Py = if ($env:READALOUD_PY) { $env:READALOUD_PY } else { (Get-Command python -CommandType Application).Source }
 & $Py -c @"
 import importlib.metadata as m, json
 for p in ('vieneu','onnxruntime','soundfile','librosa'): print(p, m.version(p))
@@ -135,8 +136,9 @@ Mọi response có dạng `{ok, request_id, ...}`; audio trả bằng `audio_b64
 ## 4. Bố cục implementation của host
 
 ```
-host/{ host.py, tts_engine.py, _smoke.py, launcher.cmd, requirements.txt,
+host/{ host.py, tts_engine.py, _smoke.py, requirements.txt,
        install.ps1, uninstall.ps1, manifest.template.json, README.md }
+# launcher.cmd KHÔNG có trong repo: install.ps1 sinh ra (xem .gitignore)
 ```
 
 ```python
@@ -176,19 +178,25 @@ def main():
 ```
 
 - `tts_engine.py`: `load()` lười và khoá bằng `threading.Lock`; `split_sentences(text, max_chars=90) -> [(sentence, tail_pause_ms)]` (giữ dấu câu; phẩy 150 ms, `.!?…` 420 ms, xuống dòng 600 ms); `sentence_frames()` trả WAV 16-bit mono 48 kHz (silence cuối câu đã ghép vào PCM, giới hạn 800 000 ký tự base64/khung); **cache LRU** PCM theo `(voice_id, text)` tối đa 64 câu / 128 MB; đọc `voices.json` với `encoding="utf-8-sig"`; **không** `subprocess`, **không** `os.system`.
-- `launcher.cmd` — entry point Chrome gọi:
+- `launcher.cmd` — entry point Chrome gọi, **do `install.ps1` sinh ra** tại `%LOCALAPPDATA%\ReadAloudLite\host\launcher.cmd`. Repo **không** commit file này (`host/launcher.cmd` nằm trong `.gitignore`) vì nó chứa đường dẫn tuyệt đối của đúng máy đã cài; mẫu (giá trị trong `<...>` do installer dò được):
 
 ```bat
 @echo off
+rem Read Aloud Lite - native messaging host launcher.
+rem GENERATED by host/install.ps1 from the paths detected on THIS machine.
+rem Generated on every install: do not commit it, do not hand-edit it -
+rem re-run install.ps1 (with -PythonPath / -ModelDir / -VoicesFile) instead.
 setlocal
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 set "PYTHONNOUSERSITE=1"
-set "READALOUD_PY=F:\source\reup\client\.venvs\tts\Scripts\python.exe"
-set "READALOUD_MODEL=F:\source\reup\client\models\vieneu"
-set "READALOUD_VOICES=%APPDATA%\CVSS\voices\voices.json"
+set "READALOUD_PY=<python.exe đã dò>"
+set "READALOUD_MODEL=<thư mục HF-cache đã dò>"
+set "READALOUD_VOICES=<voices.json đã dò>"
 "%READALOUD_PY%" -u "%~dp0host.py"
 ```
+
+Muốn đổi đường dẫn: chạy lại `install.ps1 -PythonPath ... -ModelDir ... -VoicesFile ...` (hoặc đặt `$env:READALOUD_PY` / `READALOUD_MODEL` / `READALOUD_VOICES` rồi cài lại) — **đừng** sửa tay `launcher.cmd`, lần cài sau sẽ ghi đè.
 
 **Không bao giờ** `>` hay `2>&1` trong launcher — stdout là kênh protocol, log do `host.py` tự ghi. Launcher đã set sẵn `HF_HUB_OFFLINE=1`, `HF_HUB_DISABLE_SYMLINKS_WARNING=1`, `HF_HUB_DISABLE_TELEMETRY=1`, `TRANSFORMERS_OFFLINE=1` (host set lại trong `_prepare_env` nên chạy tay cũng giống). Dùng `python.exe -u`, **không** dùng `pythonw.exe` (nó có thể để `sys.stdout is None`); Chrome spawn host không console nên `launcher.cmd` không nhấp nháy cửa sổ. `.cmd` làm `path` **chưa** được xác minh trên Edge/Chrome thật (⏳ E2E); nếu bị từ chối thì dự phòng: trỏ thẳng `python.exe` với `host.py` ở `argv`.
 
@@ -291,35 +299,53 @@ Popup: gọi `tts/voices` → host `list_voices` để render **25 `<option>`** 
 projects/reader-extension/          # chính là extension (load unpacked) hoặc .crx đã ký
   manifest.json, background.js, content.js, popup.*, offscreen.*
   lib/                               # constants.js, native.js, text.js, playback.js
-  host/                              # host.py, tts_engine.py, _smoke.py, launcher.cmd,
+  host/                              # host.py, tts_engine.py, _smoke.py,
                                      # requirements.txt, README.md
-  host/install.ps1                   # kiểm tra venv → copy host → ghi manifest → set registry
-  host/uninstall.ps1                 # xoá registry + %LOCALAPPDATA%\ReadAloudLite
+  host/install.ps1                   # dò Python/model/voices → copy host → SINH launcher.cmd
+                                     # → ghi manifest → set registry
+  host/uninstall.ps1                 # xoá registry + thư mục cài (mặc định %LOCALAPPDATA%\ReadAloudLite)
   host/manifest.template.json        # mẫu manifest native (install.ps1 ghi manifest trực tiếp)
 ```
 
-Zip phát hành `readaloud-lite-<version>.zip` chứa nguyên cây trên. **Không** đóng gói model, `voices.json`, venv, `tests/`, `.scratch/`. Nâng cấp: chạy lại `install.ps1` (copy đè `%LOCALAPPDATA%\ReadAloudLite\host`) → **Reload** card extension → mở lại tab. **Đường dẫn registry không đổi** giữa các bản nên không cần gỡ trước. Host cũ giữ RAM tới khi port đóng; nếu còn: `Get-Process python | ? { $_.Path -like '*\.venvs\tts\*' } | Stop-Process`. Host trả `protocol: 1`; extension từ chối `protocol` khác ⇒ "cài lại host".
+Zip phát hành `readaloud-lite-<version>.zip` chứa nguyên cây trên. **Không** đóng gói model, `voices.json`, venv, `tests/`, `.scratch/`, và **không** đóng gói `host/launcher.cmd` (file đó sinh ra lúc cài, đã `gitignore`). Nâng cấp: chạy lại `install.ps1` (copy đè `%LOCALAPPDATA%\ReadAloudLite\host` + sinh lại launcher) → **Reload** card extension → mở lại tab. **Đường dẫn registry không đổi** giữa các bản nên không cần gỡ trước. Host cũ giữ RAM tới khi port đóng; nếu còn: `Get-Process python | ? { $_.Path -like '*\Scripts\python.exe' } | Stop-Process`. Host trả `protocol: 1`; extension từ chối `protocol` khác ⇒ "cài lại host".
 
 ## 8. Cài đặt (happy path)
 
-1. ```powershell
-   $dst = "$env:LOCALAPPDATA\ReadAloudLite\host"; $nat = "$env:LOCALAPPDATA\ReadAloudLite\native"
-   New-Item -ItemType Directory -Force -Path $dst, $nat | Out-Null; Copy-Item ".\host\*" $dst -Force
-   ```
-2. Chạy kiểm tra §2 → phải ra `vieneu 3.8.5` và `voices: 25`; sửa `READALOUD_PY` / `READALOUD_MODEL` / `READALOUD_VOICES` trong `launcher.cmd` nếu máy khác.
-3. Chạy tay host một lần (bắt lỗi sớm, không qua Chrome): `$env:PYTHONUTF8="1"` rồi `& "F:\source\reup\client\.venvs\tts\Scripts\python.exe" "$env:LOCALAPPDATA\ReadAloudLite\host\host.py"`, gõ `{"type":"ping","request_id":"t1"}` + Enter (Ctrl+Z Enter để EOF). Kỳ vọng một khung `pong` — ký tự lạ trong console là bình thường vì protocol là binary.
-4. Lấy `$id` bằng §5, ghi manifest **không BOM**:
+`install.ps1` **portable**: script không chứa đường dẫn máy dev nào; mọi đường dẫn được dò lúc cài (hoặc truyền qua tham số / biến môi trường) rồi **sinh** `launcher.cmd` từ kết quả. Chạy từ thư mục repo extension:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\host\install.ps1           # tự dò rồi cài
+powershell -NoProfile -ExecutionPolicy Bypass -File .\host\install.ps1 -WhatIf   # chỉ in ra, không ghi gì
+```
+
+| Thứ tự dò | Python | Model | Voices |
+|---|---|---|---|
+| 1 | `-PythonPath` | `-ModelDir` | `-VoicesFile` |
+| 2 | `$env:READALOUD_PY` | `$env:READALOUD_MODEL` | `$env:READALOUD_VOICES` |
+| 3 | `%LOCALAPPDATA%\ReadAloudLite\venv\Scripts\python.exe` | `$env:HF_HOME` | — |
+| 4 | `python` / `python3` trên PATH | `%LOCALAPPDATA%\ReadAloudLite\models` | `%APPDATA%\CVSS\voices\voices.json` |
+| Không thấy | **lỗi cứng** + hướng dẫn `uv venv` / `pip install -r host\requirements.txt` (nhắc cả `-PythonPath`) | **cảnh báo** (host trả `MODEL_MISSING`) | **cảnh báo** (host trả `VOICES_MISSING`) |
+
+- **Venv riêng luôn thắng PATH:** PATH `python` thường là interpreter hệ thống không có `vieneu`, nên venv mặc định `%LOCALAPPDATA%\ReadAloudLite\venv` được dò **trước** PATH; PATH chỉ là phương án cuối.
+- Chỉ nhận `python.exe` thật: alias 0 byte của Microsoft Store (`%LOCALAPPDATA%\Microsoft\WindowsApps\python.exe`, nó mở Store) và shim `python.cmd`/`.bat` trên PATH đều bị bỏ qua.
+- Installer kiểm tra `site-packages` cạnh `python.exe` có `vieneu`, `onnxruntime`, `librosa`, `soundfile` (không chạy subprocess). Thiếu gói thì **cảnh báo to** kèm cách sửa — interpreter lấy từ PATH còn được nhắc tạo venv riêng; installer không bao giờ lặng lẽ coi một python hệ thống là venv TTS.
+- Đích cài mặc định `%LOCALAPPDATA%\ReadAloudLite`; `-InstallDir` cho phép cài song song/portable (truyền cùng `-InstallDir` cho `uninstall.ps1`). `uninstall.ps1` chỉ xoá `-InstallDir` khi leaf là `ReadAloudLite` **và** nằm dưới `%LOCALAPPDATA%`; ngoài ra (bản portable ổ khác) phải thêm `-Force`.
+- Repo **không** chứa `launcher.cmd` (`host/launcher.cmd` đã `gitignore`); installer là nguồn duy nhất sinh ra nó.
+
+install.ps1 làm: dò 3 đường dẫn → copy `host.py`/`tts_engine.py`/`requirements.txt`/`_smoke.py`/`README.md` → **sinh `launcher.cmd`** → ghi `native\com.readaloudlite.host.json` (không BOM) → set 4 khoá `HKCU` (§5) → `Unblock-File`. Idempotent: chạy lại để nâng cấp.
+
+1. Kiểm tra phụ thuộc (§2) → phải ra `vieneu 3.8.5` và `voices: 25`. Nếu sai: chạy lại `install.ps1 -PythonPath ... -ModelDir ... -VoicesFile ...`; **đừng** sửa tay `launcher.cmd` (lần cài sau sẽ ghi đè).
+2. Chạy tay host một lần (bắt lỗi sớm, không qua Chrome) — lấy python từ launcher vừa sinh:
    ```powershell
-   $json = @{ name = $name; description = "Read Aloud Lite - TTS host (vieneu, chay cuc bo)"
-     path = "$env:LOCALAPPDATA\ReadAloudLite\host\launcher.cmd"; type = "stdio"
-     allowed_origins = @("chrome-extension://$id/") } | ConvertTo-Json -Depth 4
-   [IO.File]::WriteAllText("$env:LOCALAPPDATA\ReadAloudLite\native\$name.json", $json, (New-Object Text.UTF8Encoding($false)))
+   $env:PYTHONUTF8 = "1"
+   $py = (Select-String "$env:LOCALAPPDATA\ReadAloudLite\host\launcher.cmd" -Pattern 'set "READALOUD_PY=(.+)"').Matches[0].Groups[1].Value
+   & $py "$env:LOCALAPPDATA\ReadAloudLite\host\host.py"
    ```
-5. Set registry bằng snippet §5 (chỉ trình duyệt thực có trên máy).
-6. `edge://extensions` hoặc `chrome://extensions` → Developer mode → **Load unpacked** → thư mục repo `projects\reader-extension` (hoặc **Reload**).
-7. Popup: **25 giọng**, mặc định `Adam bựa`, không còn nút "Tải giọng".
-8. Bôi đen một câu → **🔊 Đọc**. Đo thật: nạp model **1,78–1,92 s** khi OS cache còn nóng, **6,2 s** ở lần đầu trên máy; khung audio đầu tiên **0,38 s** khi host đã ấm và 1,4–3,0 s nếu chính cú bấm phải trả giá nạp model; mỗi câu sau đó 0,4–0,9 s (60–90 ký tự); câu đã cache ~5 ms.
-9. **Preload bật (mặc định):** port native trong **background.js** giữ service worker + host sống và model nằm trong RAM (~600–900 MB) — đây là thứ làm cú bấm đầu tiên nhanh. Offscreen document (AudioContext) có thể bị Chrome đóng sau ~30 s không phát audio; lần bấm sau tạo lại document (vài ms) và dùng lại host/model đã ấm, không nạp lại. **Preload tắt:** background chủ động đóng offscreen và ngắt port ⇒ host thoát theo EOF (đo 64 ms) và RAM được trả lại; lần đọc kế nạp lại từ đĩa (không mạng).
+   gõ `{"type":"ping","request_id":"t1"}` + Enter (Ctrl+Z Enter để EOF). Kỳ vọng một khung `pong` — ký tự lạ trong console là bình thường vì protocol là binary.
+3. `edge://extensions` hoặc `chrome://extensions` → Developer mode → **Load unpacked** → thư mục repo `projects\reader-extension` (hoặc **Reload**). Manifest + registry đã do `install.ps1` ghi; §5 chỉ để khôi phục thủ công.
+4. Popup: **25 giọng**, mặc định `Adam bựa`, không còn nút "Tải giọng".
+5. Bôi đen một câu → **🔊 Đọc**. Đo thật: nạp model **1,78–1,92 s** khi OS cache còn nóng, **6,2 s** ở lần đầu trên máy; khung audio đầu tiên **0,38 s** khi host đã ấm và 1,4–3,0 s nếu chính cú bấm phải trả giá nạp model; mỗi câu sau đó 0,4–0,9 s (60–90 ký tự); câu đã cache ~5 ms.
+6. **Preload bật (mặc định):** port native trong **background.js** giữ service worker + host sống và model nằm trong RAM (~600–900 MB) — đây là thứ làm cú bấm đầu tiên nhanh. Offscreen document (AudioContext) có thể bị Chrome đóng sau ~30 s không phát audio; lần bấm sau tạo lại document (vài ms) và dùng lại host/model đã ấm, không nạp lại. **Preload tắt:** background chủ động đóng offscreen và ngắt port ⇒ host thoát theo EOF (đo 64 ms) và RAM được trả lại; lần đọc kế nạp lại từ đĩa (không mạng).
 
 ## 9. Xử lý sự cố
 
@@ -329,7 +355,7 @@ Zip phát hành `readaloud-lite-<version>.zip` chứa nguyên cây trên. **Khô
 | 2 | `Access ... is forbidden.` | `allowed_origins` không khớp ID thật | tính lại ID từ `key` (§5) rồi ghi lại manifest host |
 | 3 | Chrome im lặng bỏ qua host | manifest có BOM / comment / dấu phẩy cuối | ghi lại bằng `UTF8Encoding($false)`; `ConvertFrom-Json` để validate |
 | 4 | Not found dù khoá đã có | `(Default)` trỏ `launcher.cmd` thay vì JSON, hoặc còn `\` cuối | trỏ đúng file `.json`, không nháy, không `\` cuối |
-| 5 | `MODEL_MISSING` | `READALOUD_MODEL` sai, ổ `F:` chưa mount | `Test-Path`; `host.log` ghi đường dẫn đã dùng |
+| 5 | `MODEL_MISSING` | `READALOUD_MODEL` / `-ModelDir` sai, hoặc ổ chứa model chưa mount | `Test-Path`; `host.log` ghi đường dẫn đã dùng; chạy lại `install.ps1 -ModelDir ...` |
 | 6 | `VOICES_MISSING` / list rỗng | `%APPDATA%` của user khác, file hỏng | `Test-Path "$env:APPDATA\CVSS\voices\voices.json"`; phải UTF-8, `schema: 2` |
 | 7 | Tên giọng méo / `UnicodeEncodeError` | thiếu `PYTHONUTF8=1`, đọc file bằng locale | launcher đã set; đọc bằng `encoding="utf-8-sig"` |
 | 8 | `LICENSE_REFUSED` | cổng `ALLOW_NONCOMMERCIAL` chưa được chấp nhận | dùng bản model người dùng đã cấp phép; **không** bypass |
@@ -343,6 +369,8 @@ Zip phát hành `readaloud-lite-<version>.zip` chứa nguyên cây trên. **Khô
 | 16 | Chạy trên Edge OK, Chrome lỗi | ID khác vì thiếu `key`, hoặc khoá Chrome chưa tạo | thêm `key`; tạo cả hai khoá registry |
 | 17 | Đọc xong vẫn giữ ~600 MB RAM | port chưa đóng, offscreen còn sống | bình thường; hoặc `Stop-Process` python của venv |
 | 18 | Bôi đen **không thấy nút Đọc** ngay sau Load unpacked/Reload | MV3 chỉ tự chạy content script ở tab mới; tab mở trước đó chưa được inject | mở tab mới hoặc F5 tab đang dùng; kiểm chứng bằng `npm.cmd run test:e2e` (dùng tab mới) |
+| 19 | `install.ps1` báo "Không tìm thấy python.exe dùng được" | máy mới: chưa có python trên PATH và chưa có venv mặc định | làm theo hướng dẫn in ra: `uv venv "%LOCALAPPDATA%\ReadAloudLite\venv"` + `pip install -r host\requirements.txt`, hoặc `-PythonPath "C:\...\venv\Scripts\python.exe"` |
+| 20 | Cài xong nhưng host `ImportError: vieneu` / không ra tiếng | installer dò nhầm `python` trên PATH (không có gói TTS) — xem cảnh báo lúc cài | chạy lại `install.ps1 -PythonPath "C:\...\venv\Scripts\python.exe"` |
 
 ## 10. Bảo mật & quyền riêng tư
 
@@ -370,6 +398,8 @@ Zip phát hành `readaloud-lite-<version>.zip` chứa nguyên cây trên. **Khô
 - [ ] Chạy `uninstall.ps1` rồi đọc lại → toast "Chưa cài bộ đọc VieNeu", vẫn có tiếng bằng giọng OS.
 - [ ] Reload extension khi host đang chạy → host cũ thoát, port mới chạy, không có python mồ côi.
 - [ ] **Preload tắt**: sau khi đọc xong ~30 s (offscreen bị đóng), `Get-Process python` không còn tiến trình host (EOF hoạt động). **Preload bật**: host vẫn sống để giữ model ấm — đúng thiết kế, không phải rò rỉ.
+- [ ] **Portable:** không còn đường dẫn máy dev trong file phát hành (`docs/`, `host/`, `README.md`) — chỉ còn trong `tests/` (tester sở hữu); `install.ps1 -WhatIf` trên máy lạ (hoặc với `$env:LOCALAPPDATA` tạm) không ghi gì, chỉ cảnh báo model/voices.
+- [ ] Xoá `%LOCALAPPDATA%\ReadAloudLite\host\launcher.cmd` rồi chạy lại `install.ps1` → launcher được sinh lại và host vẫn đọc được (installer là nguồn duy nhất).
 
 ## 12. Trạng thái xác minh
 
