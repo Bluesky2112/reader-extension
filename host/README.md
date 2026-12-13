@@ -1,0 +1,191 @@
+# Read Aloud Lite — native host (VieNeu v3 Turbo)
+
+Python side of the extension: a **native messaging host** that speaks the Chrome
+stdio protocol on one side and drives the user's own local VieNeu stack on the
+other. Nothing here is imported by the extension; `install.ps1` copies this
+folder to `%LOCALAPPDATA%\ReadAloudLite\host` and registers the native manifest.
+
+| File | Purpose |
+|---|---|
+| `host.py` | stdio loop: 4-byte LE length + UTF-8 JSON, threaded router, log, watchdog |
+| `tts_engine.py` | lazy VieNeu load, 25-voice catalogue, sentence split, PCM → WAV, LRU cache |
+| `_smoke.py` | standalone synthesis (no protocol) → `%TEMP%\t2s_smoke.wav` |
+| `launcher.cmd` | what Chrome/Edge actually spawn (absolute venv python, UTF-8, offline env) |
+| `manifest.template.json` | native host manifest sample; `install.ps1` writes the real manifest inline (no template read) |
+| `install.ps1` / `uninstall.ps1` | idempotent install / reversible removal (`HKCU`, no admin) |
+| `requirements.txt` | packages the user's TTS venv must already have |
+
+## Requirements
+
+| Item | This machine |
+|---|---|
+| Python | `F:\source\reup\client\.venvs\tts\Scripts\python.exe` (3.11.18, 64-bit) |
+| Packages | `vieneu 3.8.5`, `onnxruntime 1.32.0`, `soundfile 0.14.0`, `librosa 0.11.0` |
+| Model | `F:\source\reup\client\models\vieneu` (HF-cache layout, ~581 MB, `hub\` inside) |
+| Voices | `%APPDATA%\CVSS\voices\voices.json` (schema 2, 25 names, default `Adam bựa`) |
+| Rights | write access to `HKCU` — **no admin required** |
+
+The model, `voices.json` and the venv are **never** copied into the repo or the
+extension: the host reads them from disk on every start.
+
+## Environment
+
+`install.ps1` writes these into the generated `launcher.cmd`; `tts_engine.py`
+sets the same defaults itself, so running `python host.py` by hand behaves
+identically.
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `READALOUD_PY` | interpreter that owns the TTS venv | path above |
+| `READALOUD_MODEL` | folder containing `hub\models--pnnbao-ump--*` | path above |
+| `READALOUD_VOICES` | `voices.json` catalogue | `%APPDATA%\CVSS\voices\voices.json` |
+| `HF_HOME` | set to `READALOUD_MODEL` when that folder has `hub\` | derived |
+| `HF_HUB_OFFLINE` / `TRANSFORMERS_OFFLINE` | no network, ever | `1` |
+| `ALLOW_NONCOMMERCIAL` | set to `0`/`false` to refuse the model licence | unset |
+
+Model directories are resolved **by glob**, never hardcoded SHAs:
+
+```
+<model>\hub\models--pnnbao-ump--VieNeu-TTS-v3-Turbo\snapshots\*\onnx_update
+<model>\hub\models--OpenMOSS-Team--MOSS-Audio-Tokenizer-Nano-ONNX\snapshots\*
+```
+
+`tts_engine.py` passes the resolved `onnx_dir`, `codec_dir` and `backbone_repo`
+(=`…\snapshots\<sha>`) into `Vieneu(mode="v3turbo", backend="onnx", threads=4)`
+and calls `infer(text, voice=<id>, max_chars=len(text), apply_watermark=False)`.
+
+## Install / uninstall
+
+```powershell
+cd projects\reader-extension
+powershell -ExecutionPolicy Bypass -File .\host\install.ps1     # no admin
+powershell -ExecutionPolicy Bypass -File .\host\uninstall.ps1   # removes keys + %LOCALAPPDATA%\ReadAloudLite
+```
+
+`install.ps1` derives the extension ID from the `key` in `manifest.json`
+(SHA-256 of the DER key, first 16 bytes → a–p), copies the host, writes
+`%LOCALAPPDATA%\ReadAloudLite\native\com.readaloudlite.host.json` (no BOM) and
+sets `(Default)` of `HKCU\Software\{Google\Chrome|Microsoft\Edge|Chromium|BraveSoftware\Brave-Browser}\NativeMessagingHosts\com.readaloudlite.host`
+to that JSON path. It takes `-PythonPath`, `-ModelDir`, `-VoicesFile` for other
+machines.
+
+## Protocol
+
+Framing: **4-byte little-endian uint32 length + UTF-8 JSON**, one message per
+frame; `length == 0` on stdin is EOF and the host exits. Chrome caps
+host → browser frames at 1 MB, so every `audio_b64` is kept **< 800 000
+characters** (a sentence whose WAV would exceed that is split at a space and
+synthesised in halves).
+
+Requests:
+
+```json
+{ "type": "ping",        "request_id": "a1" }
+{ "type": "list_voices", "request_id": "a2" }
+{ "type": "status",      "request_id": "a3" }
+{ "type": "warm",        "request_id": "a4" }
+{ "type": "speak",       "request_id": "a5", "text": "…", "voice_id": "Adam bựa", "speed": 1.0 }
+{ "type": "stop",        "request_id": "a6" }
+```
+
+Responses:
+
+```json
+{ "ok": true, "request_id": "a1", "type": "pong", "protocol": 1, "host_version": "1.0.0",
+  "python": "3.11.18", "model": "vieneu-v3-turbo" }
+
+{ "ok": true, "request_id": "a2", "model": "vieneu-v3-turbo", "sample_rate": 48000,
+  "default_voice": "Adam bựa",
+  "voices": [ { "id": "Adam bựa", "label": "Adam bựa", "default": true, "offline": true }, … ] }
+
+{ "ok": true, "request_id": "a3", "model_loaded": true, "model_loading": false,
+  "voice_id": "Adam bựa", "queue_depth": 0, "in_flight": "a5", "sample_rate": 48000 }
+
+{ "ok": true, "request_id": "a4", "model_loading": true }        // or model_loaded: true
+{ "ok": true, "request_id": "a6", "stopped": true }
+
+{ "ok": true, "request_id": "a5", "seq": 0, "final": false, "sample_rate": 48000,
+  "duration_ms": 1110, "audio_b64": "UklGR…" }                   // PCM 16-bit mono WAV, 48 kHz
+{ "ok": true, "request_id": "a5", "seq": 1, "final": true,  … }
+{ "ok": true, "request_id": "a5", "done": true }
+
+{ "ok": false, "request_id": "a5", "error": { "code": "CANCELLED", "message": "Đã dừng theo yêu cầu." } }
+```
+
+- **Exactly one** audio frame per sentence (or per size-guard half); `final` is
+  `true` only on the last one, immediately followed by `{done:true}`. There is
+  no `gap_after_ms`: the pause is already baked into the PCM of the frame that
+  ends the sentence.
+- **Error codes**: `BAD_FRAME`, `BAD_REQUEST`, `TOO_LONG` (>20 000 chars),
+  `MODEL_MISSING`, `VOICES_MISSING`, `LICENSE_REFUSED`, `SYNTH_FAILED`,
+  `TIMEOUT`, `CANCELLED`, `UNKNOWN_TYPE`. `message` is displayable Vietnamese.
+- **Single in-flight slot.** A new `speak` cancels the running one (its request
+  ends silently, no frames); `stop` cancels it with `CANCELLED`. Nothing is
+  queued.
+- **Threads.** The main thread only reads frames and answers `ping`/`status`/
+  `stop`, so `stop` replies in ~0.0 ms while audio is being synthesised. One
+  worker thread owns the model and writes the frames. A watchdog exits the
+  process if `os.getppid()` changes (orphan guard).
+- **Timeouts.** 120 s per sentence (`TIMEOUT`), 120 s for the whole model load
+  (the host logs and exits so the browser spawns a clean process).
+- **Safety.** `import numpy/soundfile` happens on the main thread before any
+  worker starts (`prewarm_imports`): a first-time native import inside a worker
+  thread wedged inside `LoadLibrary` on this machine. No `subprocess`, no
+  `os.system`, no shell, no network; the log stores metadata only — never text.
+
+## Sentence splitting and pauses
+
+`split_sentences(text)` mirrors the extension's old boundaries — after
+`.!?…`, after `,;:—–`, and at newlines — but **keeps the punctuation** so the
+model can use it for intonation, and soft-splits anything longer than **90
+characters** at a space. Each sentence is padded with real silence:
+
+| Boundary | Inserted silence |
+|---|---|
+| `,` `;` `:` `—` `–` | 150 ms |
+| `.` `!` `?` `…` | 420 ms |
+| newline (paragraph) | 600 ms |
+
+On top of that the model adds its own 150–350 ms tail, so a comma measures as a
+~400–500 ms silent run and a full stop as ~760–800 ms in the decoded WAV.
+
+Synthesised sentences are cached (LRU, 64 entries / 128 MB, key
+`(voice_id, text)`), so re-reading the same passage answers in ~5 ms. Playback
+rate is **not** part of the key: the extension applies speed with
+`AudioBufferSourceNode.playbackRate`.
+
+## Verify by hand
+
+```powershell
+# 1. Synthesis only (no protocol)
+$env:PYTHONUTF8 = "1"
+& "F:\source\reup\client\.venvs\tts\Scripts\python.exe" host\_smoke.py
+# → %TEMP%\t2s_smoke.wav (48 kHz, 16-bit mono)
+
+# 2. Full host, driven by the browser
+#    (install first, then read a sentence in Edge; watch the log)
+Get-Content "$env:LOCALAPPDATA\ReadAloudLite\host.log" -Tail 20
+
+# 3. Registry
+reg query "HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.readaloudlite.host" /ve
+```
+
+Measured on this machine (Adam bựa, 48 kHz): `ping` 128 ms including the 0.08 s
+prewarm, `list_voices` 4 ms, `warm` ack 0 ms, model load 1.8–1.9 s (warm OS
+cache) / 6.2 s cold, first audio frame 0.38 s after a warm `speak` and
+1.4–3.0 s when the `speak` itself pays for the load, ~0.4–0.9 s per sentence
+afterwards, `stop` ack 0.0 ms, EOF exit 64 ms.
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| "Specified native messaging host not found" | key missing / `(Default)` points to `launcher.cmd` / manifest has a BOM | re-run `install.ps1`; the value must be the `.json` path |
+| "Access … is forbidden" | `allowed_origins` ≠ real extension ID | re-run `install.ps1` after changing `key` in `manifest.json` |
+| `MODEL_MISSING` | `READALOUD_MODEL` wrong or the drive is not mounted | `Test-Path`; the log prints the absolute paths used |
+| `VOICES_MISSING` | wrong `%APPDATA%`, file not UTF-8, schema ≠ 2 | check `READALOUD_VOICES` |
+| `LICENSE_REFUSED` | `ALLOW_NONCOMMERCIAL=0` explicitly | unset it if you are licensed to use the model |
+| Host exits immediately | stdin EOF (browser closed the port) or a bad `READALOUD_PY` | read `host.log`; run `_smoke.py` with the same interpreter |
+| Weird characters in a console | the protocol is binary, not line-based | ignore it; use a driver script |
+| No sound but `ok:true` | AudioContext blocked / offscreen document closed early | click again (user gesture) |
+| ~600–900 MB RAM held | the host keeps the model warm by design | turn off "Nạp sẵn VieNeu" in the popup |

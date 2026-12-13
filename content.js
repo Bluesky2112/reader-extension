@@ -1,14 +1,30 @@
 (() => {
   // Read Aloud Lite - in-page UI only.
   //
-  // All speech happens in the extension's offscreen document, so this script
-  // never blocks the host page: no synthesis, no model loading, no full-page
-  // MutationObserver. It only shows two small buttons and forwards messages.
+  // All speech happens in the extension (native host -> offscreen document), so
+  // this script never blocks the host page: no synthesis, no model loading, no
+  // full-page MutationObserver. It only shows two small buttons and forwards
+  // messages.
 
   const READ_BTN_ID = 'fb-reader-btn';
   const STOP_BTN_ID = 'fb-reader-stop';
   const TOAST_ID = 'fb-reader-toast';
-  const MAX_TEXT_LENGTH = 50_000;
+  // Keep in sync with MAX_TEXT_LENGTH in lib/constants.js (the exported source of
+  // truth): content scripts are not ES modules, so the literal is repeated here.
+  // It must match the native host's MAX_TEXT (host/tts_engine.py, 20 000): a
+  // longer request is answered `TOO_LONG` (fatal), so the extra text is cut here
+  // and the user is told, instead of the read failing.
+  const MAX_TEXT_LENGTH = 20_000;
+  const CONTENT_VERSION = '3.1.0';
+
+  // On an extension reload Chrome does not re-run content scripts in existing
+  // tabs, but a repeated manual injection can happen. Removing the previous
+  // instance first keeps exactly one button and one set of listeners per frame.
+  try {
+    globalThis.__readAloudLite?.teardown?.();
+  } catch {
+    // ignore a foreign/old instance
+  }
 
   let readButton = null;
   let stopButton = null;
@@ -24,6 +40,12 @@
   const WARM_THROTTLE_MS = 3000;
   let lastWarmAt = 0;
 
+  const listeners = [];
+  function listen(target, type, handler, options) {
+    target.addEventListener(type, handler, options);
+    listeners.push([target, type, handler, options]);
+  }
+
   chrome.storage.sync
     .get({ isEnabled: true, engine: 'auto' })
     .then((value) => {
@@ -31,16 +53,18 @@
       engine = value.engine || 'auto';
     })
     .catch(() => {});
-  chrome.storage.onChanged.addListener((changes, area) => {
+  const onStorageChanged = (changes, area) => {
     if (area !== 'sync') return;
     if (changes.isEnabled) enabled = changes.isEnabled.newValue !== false;
     if (changes.engine) engine = changes.engine.newValue || 'auto';
-  });
+  };
+  chrome.storage.onChanged.addListener(onStorageChanged);
+  listeners.push([chrome.storage.onChanged, 'onChanged', onStorageChanged]);
 
-  // Chrome closes the offscreen audio host ~30 s after audio stops, which drops
-  // the 63 MB model from RAM (it stays in OPFS). Warming while the user is still
-  // selecting text means the Read click usually finds the engine ready, instead
-  // of paying the ~1.5 s reload. Throttled so drag-selecting cannot spam IPC.
+  // Chrome closes the native host when the service worker / offscreen document
+  // goes idle (~30 s after audio stops). Warming while the user is still
+  // selecting text means the Read click usually finds the host (and its 581 MB
+  // model) already loading, instead of paying the cold start.
   //
   // Literal type instead of MSG.WARM: content scripts are not ES modules and
   // cannot import lib/constants.js ('tts/warm' is the value defined there).
@@ -58,10 +82,19 @@
   // Cut on a word boundary so the last spoken word is still a word. Only the
   // truncation *fact* is recorded here: a `keyup` selection check must not toast,
   // so startReading() shows the message once a read actually starts.
+  //
+  // Punctuation AND line breaks survive normalization: the host turns a comma
+  // into a ~150 ms pause, `.?!…` into ~420 ms and a newline into ~600 ms, so
+  // collapsing newlines here would flatten real paragraph pauses.
   let lastSelectionTruncated = false;
   const selectedText = () => {
     const selection = window.getSelection?.();
-    const raw = String(selection ?? '').replace(/\s+/g, ' ').trim();
+    const raw = String(selection ?? '')
+      .replace(/\u00a0/g, ' ')
+      .replace(/\r\n?/g, '\n')
+      .replace(/[ \t]+/g, ' ')
+      .replace(/ ?\n[ \t]*(?:\n[ \t]*)+/g, '\n')
+      .replace(/^[\s]+|[\s]+$/g, '');
     lastSelectionTruncated = raw.length > MAX_TEXT_LENGTH;
     if (!lastSelectionTruncated) return raw;
 
@@ -192,12 +225,14 @@
 
   // Keep in sync with SPEAK_WATCHDOG_MS in lib/constants.js: content scripts are
   // not modules, so the value is repeated here (a test asserts the equality).
-  // It must stay above the 30 s download-headers timeout: the first body bytes
-  // of a 63 MB download may legitimately take that long.
+  // It is deliberately below the native host's 120 s first-frame deadline
+  // (SENTENCE_TIMEOUT_S / LOAD_GUARD_S): the first click may wait for the 581 MB
+  // model load, and the offscreen document sends an `alive` pulse every 5 s so a
+  // healthy load keeps re-arming this.
   const SPEAK_WATCHDOG_MS = 35000;
   let watchdogTimer = 0;
 
-  // A dead engine (worker crash, stalled model load) would otherwise leave the
+  // A dead engine (host crash, stalled model load) would otherwise leave the
   // stop button up forever with no audio.
   function armWatchdog() {
     clearWatchdog();
@@ -210,7 +245,7 @@
       // button and no Esc. stopReading() sends tts/stop, which bumps the offscreen
       // request generation, so that parked Speak becomes stale and cannot play.
       stopReading();
-      showToast('Không nhận được phản hồi từ engine đọc; thử lại.', 6000);
+      showToast('Không nhận được phản hồi từ bộ đọc; đã dừng. Thử lại.', 6000);
     }, SPEAK_WATCHDOG_MS);
   }
 
@@ -266,65 +301,56 @@
   // Event wiring
   // ---------------------------------------------------------------------------
 
-  document.addEventListener(
-    'mouseup',
-    (event) => {
-      if (isOwnElement(event.target)) return;
+  function onMouseUp(event) {
+    if (isOwnElement(event.target)) return;
 
-      const text = selectedText();
-      if (!text) {
-        dismissReadButton();
-        return;
-      }
+    const text = selectedText();
+    if (!text) {
+      dismissReadButton();
+      return;
+    }
 
-      if (!enabled) return;
+    if (!enabled) return;
 
-      warmNeural();
-      showReadButton(event.clientX, event.clientY, text);
-    },
-    true,
-  );
+    warmNeural();
+    showReadButton(event.clientX, event.clientY, text);
+  }
 
   // Keyboard selections (Shift+arrows, Ctrl+A) never fire `mouseup`.
-  document.addEventListener(
-    'keyup',
-    (event) => {
-      if (isOwnElement(event.target)) return;
-      // Cheap O(1) guard against running the whitespace normaliser on every key.
-      if (window.getSelection?.()?.isCollapsed !== false) return;
-      if (!selectedText()) return;
-      warmNeural();
-    },
-    true,
-  );
+  function onKeyUp(event) {
+    if (isOwnElement(event.target)) return;
+    // Cheap O(1) guard against running the whitespace normaliser on every key.
+    if (window.getSelection?.()?.isCollapsed !== false) return;
+    if (!selectedText()) return;
+    warmNeural();
+  }
 
-  document.addEventListener(
-    'mousedown',
-    (event) => {
-      if (!isOwnElement(event.target)) dismissReadButton();
-    },
-    true,
-  );
+  function onMouseDown(event) {
+    if (!isOwnElement(event.target)) dismissReadButton();
+  }
 
-  document.addEventListener(
-    'keydown',
-    (event) => {
-      if (event.key !== 'Escape') return;
-      dismissReadButton();
-      if (speaking) stopReading();
-    },
-    true,
-  );
+  function onKeyDown(event) {
+    if (event.key !== 'Escape') return;
+    dismissReadButton();
+    if (speaking) stopReading();
+  }
 
-  window.addEventListener('scroll', dismissReadButton, { passive: true });
+  const onScroll = () => dismissReadButton();
 
-  chrome.runtime.onMessage.addListener((message) => {
+  listen(document, 'mouseup', onMouseUp, true);
+  listen(document, 'keyup', onKeyUp, true);
+  listen(document, 'mousedown', onMouseDown, true);
+  listen(document, 'keydown', onKeyDown, true);
+  listen(window, 'scroll', onScroll, { passive: true });
+
+  const onRuntimeMessage = (message) => {
     if (!message || message.target !== 'ui') return;
 
     // Any engine event proves the pipeline is alive: restart the watchdog.
     if (
       message.type === 'alive' ||
       message.type === 'engine' ||
+      message.type === 'host' ||
       message.type === 'status' ||
       message.type === 'ready' ||
       message.type === 'ended' ||
@@ -349,29 +375,52 @@
         showToast(message.message || 'Một đoạn không đọc được, đã bỏ qua.', 5000);
         break;
       case 'engine':
-        if (message.engine === 'system' && message.reason === 'not-downloaded') {
-          showToast('Giọng neural chưa tải. Mở biểu tượng extension để tải một lần (63 MB).', 7000);
+        if (message.engine === 'native') break;
+        if (message.engine === 'system' && message.reason === 'native-unavailable') {
+          showToast(
+            'Chưa cài hoặc không kết nối được native host VieNeu. Đang đọc bằng giọng hệ điều hành.',
+            7000,
+          );
+        } else if (message.engine === 'system' && message.reason === 'host-crash') {
+          showToast('Bộ đọc VieNeu vừa ngắt kết nối; đang đọc bằng giọng hệ điều hành.', 6000);
         } else if (message.engine === 'system' && message.reason === 'audio-blocked') {
-          showToast('Chrome chưa cho phát âm thanh neural; lần này đọc bằng giọng hệ điều hành.', 6000);
+          showToast('Trình duyệt chưa cho phát âm thanh neural; lần này đọc bằng giọng hệ điều hành.', 6000);
+        } else if (message.engine === 'system' && message.message) {
+          showToast(`Bộ đọc VieNeu lỗi (${message.reason}); dùng giọng hệ điều hành.`, 6000);
         }
         break;
-      case 'status':
+      case 'host':
+        // Host lifecycle from the offscreen document. Only a model load that the
+        // current read is waiting on deserves a toast; `ready` is silent.
         if (!speaking) break;
-        if (message.phase === 'download' && message.progress) {
-          const total = message.progress.total || 0;
-          const loaded = message.progress.loaded || 0;
-          const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : null;
-          showToast(percent === null ? 'Đang tải giọng neural…' : `Đang tải giọng neural… ${percent}%`, 1500);
-        } else if (
-          message.phase === 'starting' ||
-          message.phase === 'session' ||
-          message.phase === 'warmup'
-        ) {
-          showToast('Đang khởi động giọng neural…', 1500);
-        }
+        if (message.state === 'warming') showToast('Đang nạp model VieNeu…', 2000);
         break;
       default:
         break;
     }
-  });
+  };
+
+  chrome.runtime.onMessage.addListener(onRuntimeMessage);
+  listeners.push([chrome.runtime.onMessage, 'onMessage', onRuntimeMessage]);
+
+  function teardown() {
+    for (const [target, type, handler, options] of listeners.splice(0)) {
+      try {
+        if (type === 'onChanged') target.removeListener(handler);
+        else if (type === 'onMessage') target.removeListener(handler);
+        else target.removeEventListener(type, handler, options);
+      } catch {
+        // ignore
+      }
+    }
+    clearWatchdog();
+    stopRepinLoop();
+    dismissToast();
+    dismissReadButton();
+    hideStopButton();
+    speaking = false;
+    if (globalThis.__readAloudLite?.teardown === teardown) globalThis.__readAloudLite = null;
+  }
+
+  globalThis.__readAloudLite = { version: CONTENT_VERSION, teardown };
 })();

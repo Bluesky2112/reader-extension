@@ -1,0 +1,6 @@
+# Runtime for the Read Aloud Lite native host (installed in the user's TTS venv).
+# These are NOT installed by this repo; `host/install.ps1` only checks them.
+vieneu>=3.8.5
+onnxruntime>=1.32.0
+soundfile>=0.14.0
+librosa>=0.11.0

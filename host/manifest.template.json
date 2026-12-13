@@ -1,0 +1,7 @@
+{
+  "name": "__HOST_NAME__",
+  "description": "Read Aloud Lite - TTS host (VieNeu v3 Turbo, chay cuc bo)",
+  "path": "__LAUNCHER_PATH__",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://__EXTENSION_ID__/"]
+}
