@@ -18,6 +18,7 @@ function makeSource() {
     startAt: null,
     started: 0,
     stopped: 0,
+    playbackRate: { value: 1 },
     start(startAt) {
       this.started += 1;
       this.startAt = startAt;
@@ -213,4 +214,47 @@ test('stop() nulls source.onended so late events cannot drain', () => {
   lateHandler();
   assert.equal(player.pending, 0);
   assert.equal(state.drained, 0, 'onDrained must not fire after stop');
+});
+
+// ---------------------------------------------------------------------------
+// playback rate (popup: 0.5x..2x)
+// ---------------------------------------------------------------------------
+
+test('push applies a rate: duration divided by rate and playbackRate set', () => {
+  const { player, sources } = makePlayer({ durations: [2, 1], lead: 0.05, gap: 0 });
+
+  player.push(pcm(), 48_000, 2);
+  close(sources[0].startAt, 0.05, 'first start (now+lead)');
+  assert.equal(sources[0].playbackRate.value, 2, 'rate 2 must be applied to the source');
+
+  player.push(pcm(), 48_000);
+  // The first chunk is 2 s long but plays in 1 s at 2x, so the next chunk is
+  // scheduled after the *scaled* duration (0.05 + 1).
+  close(sources[1].startAt, 1.05, 'second start after a rate-2 chunk');
+  assert.equal(sources[1].playbackRate.value, 1, 'the default rate must leave playbackRate at 1');
+});
+
+test('push rate 0.5 doubles the scheduled duration', () => {
+  const { player, sources } = makePlayer({ durations: [2, 2], lead: 0, gap: 0 });
+
+  player.push(pcm(), 48_000, 0.5);
+  player.push(pcm(), 48_000);
+
+  assert.equal(sources[0].playbackRate.value, 0.5);
+  close(sources[1].startAt, 4, '2 s at half speed occupies 4 s of the timeline');
+  assert.equal(sources[1].playbackRate.value, 1);
+});
+
+test('push falls back to 1x for invalid rates', () => {
+  const { player, sources } = makePlayer({ durations: [2, 1, 1], lead: 0, gap: 0 });
+
+  player.push(pcm(), 48_000, 0);
+  player.push(pcm(), 48_000, Number.NaN);
+  player.push(pcm(), 48_000, -3);
+
+  close(sources[1].startAt, 2, 'invalid rates must not stretch or shrink the timeline');
+  close(sources[2].startAt, 3);
+  for (const source of sources) {
+    assert.equal(source.playbackRate.value, 1, 'invalid rates must not be written to playbackRate');
+  }
 });

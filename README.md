@@ -1,91 +1,122 @@
-# Read Aloud Lite: đọc to bằng giọng neural on-device
+# Read Aloud Lite: đọc to bằng VieNeu v3 Turbo (native host)
 
-**Read Aloud Lite** là extension Chrome (Manifest V3) đọc to đoạn văn bản bạn bôi đen.
-Engine mặc định là **Piper (VITS) chạy on-device bằng WebAssembly** - tự nhiên hơn giọng hệ điều
-hành trên máy thử, offline, và không gửi văn bản lên bất kỳ máy chủ nào (một số máy đã có giọng
-neural của hệ điều hành cũng rất tốt; extension luôn cho chọn dùng giọng đó).
+**Read Aloud Lite** là extension Chrome/Edge (Manifest V3) đọc to đoạn văn bản bạn bôi đen.
+Giọng đọc mặc định là **VieNeu v3 Turbo** chạy cục bộ trong một **native messaging host**
+Python trên máy: 25 giọng Việt (mặc định `Adam bựa`), 48 kHz, offline, không gửi văn bản
+lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng hệ điều hành và báo lý do.
 
-> Vì sao chọn Piper, vì sao tech notes `vieneu` trong spec không áp dụng được cho repo này,
-> và các đánh đổi về dung lượng/độ trễ: xem [`docs/why-piper.html`](docs/why-piper.html).
+> Vì sao chọn kiến trúc này (kèm số đo và chi phí): [`docs/why-vieneu.md`](docs/why-vieneu.md).
+> Thiết kế, protocol, registry, bảo mật: [`docs/native-host-packaging.md`](docs/native-host-packaging.md).
+> Cài nhanh: [`docs/native-host.md`](docs/native-host.md) · Code host: [`host/README.md`](host/README.md).
 
 ## Tính năng
 
-- **Giọng neural tiếng Việt on-device** (`vi_VN-vais1000-medium`, 22 kHz, đủ thanh điệu). Đây là
-  giọng duy nhất được đóng gói: bản `vi_VN-vivos-x_low` (28 MB) bị loại vì bảng âm vị không có
-  thanh điệu tiếng Việt (xem `docs/why-piper.html`).
-- **Đọc ngay khi bấm**: câu đầu tiên được cắt ngắn và phát ngay khi tổng hợp xong; phần còn lại
-  được tổng hợp trước tối đa 2 câu, nối tiếp (một hàng đợi, không phải suy luận song song) và phát
-  nối tiếp trong lúc đang đọc.
-- **Nạp sẵn khi cần**: engine được nạp khi mở trình duyệt, khi đổi giọng/chế độ, và khi bạn bôi
-  đen văn bản. Chrome tự đóng audio host ~30 giây sau khi hết tiếng, nên model bị gỡ khỏi RAM lúc
-  đó (không tải lại - vẫn nằm trong OPFS); lần chọn kế tiếp nạp lại, đo được ~1,5 giây trên máy thử.
-- **Chế độ Tự động**: click đầu tiên sau khoảng 30 giây im lặng có thể đọc ngay bằng giọng hệ
-  điều hành trong lúc Piper nạp lại; click sau dùng Piper. Chế độ Neural thì luôn chờ Piper.
-- **Offline & riêng tư**: văn bản không rời khỏi máy. Chỉ model được tải một lần từ
-  Hugging Face (hoặc dùng nút "Tải giọng" trong popup).
-- **Không treo trang**: toàn bộ phần nặng (WASM, AudioContext) chạy trong offscreen document
-  và Web Worker; content script chỉ vẽ nút Đọc/Dừng.
-- **Dừng tức thì**, đổi tốc độ 0,5x-2x (đổi cả trường độ, không méo tiếng).
+- **Giữ nguyên nút nổi khi bôi đen**: chọn văn bản → **🔊 Đọc**; `Esc` hoặc **⏹ Dừng đọc**
+  tắt tiếng ngay.
+- **25 giọng VieNeu**: `Adam bựa` (mặc định), `Hải Đăng`, `Trúc Ly`, `Mai Anh`,
+  `Thiện Minh`, … lấy từ `%APPDATA%\CVSS\voices\voices.json`; popup liệt kê đủ 25 giọng
+  (ghi chú `offline`) và ghi nhớ lựa chọn.
+- **Bấm là đọc, không treo trang**: extension chỉ gửi text; host Python nạp model **một lần**
+  cho mỗi tiến trình và tổng hợp theo câu. Đo trên máy này: nạp model 1,8–1,9 s khi OS cache
+  còn nóng (6,2 s lần đầu), âm đầu tiên **0,38 s** khi host đã ấm, 1,4–3,0 s nếu chính cú
+  bấm phải trả giá nạp model; câu đã đọc lại ~5 ms (cache LRU).
+- **Nạp sẵn khi mở trình duyệt** (bật/tắt trong popup): port native nằm trong service worker và
+  host + model được warm ngay; port native giữ SW + host sống. Đo thật trên Edge 159 (headed và
+  headless): Chrome vẫn đóng offscreen document ~30 s sau lần phát âm cuối (`offscreen=0`), nhưng
+  host/model **vẫn sống** (không EOF, không nạp lại); lần đọc sau dùng model ấm, `first_frame` 0,25–0,85 s (E2E UUID runs)
+  thay vì 1,4–3,0 s. Tắt preload thì host bị ngắt ngay và model chỉ nạp ở lần đọc đầu.
+- **Ngắt nghỉ đúng dấu câu**: host chèn khoảng lặng thật vào PCM — phẩy/mệnh đề 150 ms,
+  kết câu 420 ms, hết đoạn 600 ms — và vẫn giữ nguyên dấu câu cho model.
+- **Dự phòng giọng hệ điều hành**: host chưa cài, `MODEL_MISSING`/`VOICES_MISSING`/
+  `LICENSE_REFUSED`, host chết giữa câu, hoặc nạp model quá lâu ⇒ đọc bằng `speechSynthesis`,
+  có toast nêu lý do; watchdog 35 s không để UI treo.
+- **Offline & riêng tư**: không HTTP, không telemetry, không API key. Host chỉ đọc model/voices
+  trên đĩa và ghi log `%LOCALAPPDATA%\ReadAloudLite\host.log` (không ghi nội dung văn bản).
 
 ## Cài đặt
 
-1. Mở `chrome://extensions/`, bật **Developer mode**.
-2. **Load unpacked** → chọn thư mục chứa repo này.
-3. Bấm icon extension → chọn giọng neural → **Tải giọng** (một lần, ~63 MB).
-4. Bôi đen văn bản trên bất kỳ trang nào → bấm **🔊 Đọc**.
+1. Cài native host (một lần, không cần admin):
 
-Chrome cần bản 116+ (offscreen document + `runtime.getContexts`).
+   ```powershell
+   cd projects\reader-extension
+   powershell -ExecutionPolicy Bypass -File .\host\install.ps1
+   ```
 
-## Cách dùng
+   Script kiểm tra venv/model/voices, copy host vào `%LOCALAPPDATA%\ReadAloudLite`,
+   ghi manifest native và đăng ký `HKCU` cho Chrome + Edge (kèm Chromium/Brave),
+   rồi in ra extension ID suy từ `key` trong `manifest.json`.
 
-- Bôi đen văn bản → nút **🔊 Đọc** hiện gần con trỏ.
-- Nút **⏹ Dừng đọc** ở góc dưới phải; `Esc` cũng dừng.
-- Popup cho phép chọn: cách đọc (Tự động / Neural / Giọng hệ điều hành), giọng neural,
-  giọng hệ điều hành dự phòng, tốc độ, bật/tắt extension.
-- Trạng thái model (chưa tải / đang tải % / sẵn sàng) hiển thị ngay trong popup.
+2. `edge://extensions` (hoặc `chrome://extensions`) → Developer mode → **Load unpacked**
+   → chọn thư mục repo này. Sau khi sửa code, bấm **Reload**.
+   **Lưu ý MV3 (nguyên nhân bug "bôi đen không thấy nút" lần đầu):** content script chỉ
+   tự chạy ở tab **mở mới**; tab đang mở trước khi Load unpacked/Reload chưa có nó →
+   mở tab mới hoặc F5 tab đó. E2E (`npm run test:e2e`) luôn dùng tab mới để kiểm chứng.
+3. Popup phải hiện **25 giọng**, mặc định `Adam bựa`, và báo `VieNeu (native)`.
+4. Bôi đen văn bản → **🔊 Đọc**.
+
+Gỡ: `powershell -ExecutionPolicy Bypass -File .\host\uninstall.ps1`.
 
 ## Kiến trúc
 
 ```
-content.js            UI trong trang: nút Đọc/Dừng, toast. Không tổng hợp, không MutationObserver.
-background.js         Service worker: vòng đời offscreen document + router tin nhắn.
-offscreen.html/.js    Audio host: AudioContext, hàng đợi phát, giọng hệ điều hành.
-lib/piper/worker.js   Web Worker: giữ engine, xử lý hàng đợi tổng hợp, huỷ theo utterance.
-lib/piper/engine.js   Piper VITS: espeak-ng WASM -> âm vị -> ONNX Runtime Web.
-lib/piper/phonemes.js Ánh xạ âm vị -> id theo bảng của từng giọng (có kiểm thử).
-lib/piper/cache.js    Lưu model vào OPFS (tải một lần).
-lib/constants.js      Hằng số dùng chung: mục tiêu/loại tin nhắn, danh sách giọng, giới hạn chunk.
-lib/text.js           Cắt câu/clause để phát sớm (có kiểm thử).
-lib/playback.js       Hàng đợi phát gapless (có kiểm thử).
-tests/                Kiểm thử tĩnh: chunking, hàng đợi phát, âm vị, manifest/MV3.
-docs/                 why-piper.html: lý do chọn Piper và các đánh đổi.
-vendor/               ONNX Runtime Web + piper_phonemize (WASM) - xem vendor/THIRD_PARTY.md.
+content.js              UI trong trang: nút Đọc/Dừng, toast, watchdog. Không tổng hợp.
+background.js           Service worker: chủ sở hữu settings, port native (connectNative), tạo offscreen, router tin nhắn.
+offscreen.html/.js      AudioContext + hàng đợi phát + fallback giọng OS; nhận frame host qua runtime message.
+lib/constants.js        Kiểu dữ liệu/giá trị mặc định dùng chung (MSG, DEFAULTS, ENGINES…).
+lib/native.js           Hằng số + tiện ích native messaging (thuần JS, test được bằng Node).
+lib/text.js             Cắt câu/mệnh đề cho fallback giọng OS (có kiểm thử).
+lib/playback.js         Hàng đợi phát gapless, hỗ trợ playbackRate (có kiểm thử).
+host/host.py            Vòng stdio native host: 4-byte LE + UTF-8 JSON, worker + watchdog.
+host/tts_engine.py      Nạp lười VieNeu, 25 giọng, chia câu, PCM 16-bit mono 48 kHz, cache.
+host/install.ps1        Cài/gỡ host, ghi registry HKCU (idempotent, không cần admin).
+docs/why-vieneu.md      Vì sao chọn kiến trúc này (tiếng Việt, kèm số đo).
+tests/                  Unit + tích hợp host thật (`host-protocol.test.js`) + E2E Edge (`e2e/`).
 ```
 
 Không có bước build: extension nạp trực tiếp từ repo, các module là ES modules gốc.
 
+Port native nằm trong **service worker** (`background.js`), không phải offscreen document: trên
+Chromium thật (kiểm bằng CDP, Edge 159) `chrome.runtime.connectNative` là `undefined` trong
+offscreen document. Offscreen chỉ giữ AudioContext/hàng đợi phát và nhận từng frame host qua
+runtime message (`tts/native/frame`); mọi message `NATIVE_*` khác do service worker trả lời, và
+frame host chỉ được chuyển cho offscreen document (không bao giờ cho content script).
+
+Để service worker không bị đóng sau ~30 s rảnh, port native trong service worker giữ SW + host
+sống (Chrome 105+); offscreen document giữ thêm port `readaloud-keepalive` và gửi message nhỏ mỗi
+20 s (một port im lặng không đủ trên Edge 159). **Đo thật (Edge 159, headless, 2026-12-13):**
+Chrome vẫn đóng offscreen document ~30 s sau lần phát âm cuối (`offscreen=0`), nhưng host/model
+**vẫn sống** (không `stdin EOF`, không nạp lại); lần đọc kế tiếp tạo lại offscreen và dùng model
+ấm — `first_frame` 0,25–0,85 s (E2E UUID runs) thay vì 1,4–3,0 s. Preload tắt thì host bị ngắt ngay (EOF) và lần đọc
+sau nạp nguội.
+
 ## Phát triển
 
 ```bash
-npm.cmd test    # = node --test "tests/**/*.test.js"
+npm.cmd test        # unit + tích hợp host thật: node --test "tests/**/*.test.js"
+npm.cmd run test:e2e # E2E Edge thật: load unpacked, bôi đen → Đọc → host.log speak done
 ```
 
-Yêu cầu Node >= 22 (tester dùng `node --test` với glob).
+Yêu cầu Node >= 22. Trên Windows, PowerShell có thể chặn `npm.ps1` (execution policy):
+dùng `npm.cmd test` hoặc gọi thẳng `node --test "tests/**/*.test.js"`. `test:e2e` cần
+Edge và native host đã cài (`host/install.ps1`); script tự SKIP kèm lý do nếu thiếu,
+và tự chạy lại ở chế độ có cửa sổ nếu headless không dựng được extension. Đổi đường dẫn
+Edge bằng `EDGE_BIN=...`, ép có cửa sổ bằng `E2E_HEADED=1`.
 
-- Trên Windows, PowerShell có thể chặn `npm.ps1` (execution policy). Khi đó dùng
-  `npm.cmd test`, hoặc gọi thẳng `node --test "tests/**/*.test.js"`. Không cần cài gói nào.
-- Không có bundler. `vendor/` chứa mã WASM đã kiểm tra; model không nằm trong repo.
-- `manifest.json` bật `cross_origin_embedder_policy`/`cross_origin_opener_policy` để
-  ONNX Runtime dùng SharedArrayBuffer và chạy đa luồng; nếu thiếu, engine tự lùi về 1 luồng.
-- CSP `script-src 'self' 'wasm-unsafe-eval'` là bắt buộc cho WebAssembly trong MV3.
+## Lịch sử engine
+
+Bản 3.1.0 thay engine Piper/VITS WASM (một giọng Việt, tải model vào OPFS) bằng **native
+messaging host** dùng đúng stack VieNeu v3 Turbo của người dùng: 25 giọng, 48 kHz, model
+nạp một lần. Toàn bộ mã Piper (`lib/piper/`, `vendor/ort/`, `vendor/piper/`,
+`docs/why-piper.html`) và UI tải giọng/tiến trình tải đã được **xoá** khỏi repo và khỏi
+manifest; lịch sử vẫn nằm trong git. Lý do đổi: xem `docs/why-vieneu.md`.
 
 ## Quyền riêng tư
 
-Không thu thập dữ liệu, không analytics. Văn bản được xử lý cục bộ. Kết nối mạng duy nhất
-là tải model giọng đọc (một lần) từ Hugging Face khi bạn bấm "Tải giọng" hoặc chọn chế độ
-Neural.
+Không thu thập dữ liệu, không analytics. Văn bản được xử lý cục bộ trong extension và
+native host. Không có kết nối mạng nào ở runtime (model đã có sẵn trên đĩa).
 
 ## Giấy phép
 
-Mã nguồn: Apache-2.0 (xem `LICENSE`). Thành phần bên thứ ba: xem `vendor/THIRD_PARTY.md`
-(ONNX Runtime MIT, Piper MIT, espeak-ng GPL-3.0).
+Mã nguồn: Apache-2.0 (xem `LICENSE`). Model VieNeu và 25 giọng là bản sao cục bộ của
+người dùng, **không** được đóng gói hoặc phân phối lại trong repo này; host chỉ dùng,
+không vô hiệu hoá cổng cấp phép `ALLOW_NONCOMMERCIAL`.

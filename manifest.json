@@ -1,12 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Read Aloud Lite",
-  "version": "3.0.0",
-  "description": "Đọc to văn bản được chọn bằng giọng neural on-device (Piper) hoặc giọng hệ điều hành. Không gửi văn bản lên máy chủ.",
+  "version": "3.1.0",
+  "description": "Đọc to văn bản được chọn bằng VieNeu v3 Turbo qua native messaging host, hoặc giọng hệ điều hành. Không gửi văn bản lên máy chủ.",
   "minimum_chrome_version": "116",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsItiNVgf2gnQQzTRr4zfw5sA7bu+fgaUMzN8c/pgFW/DPVgRPN32jE/xf/e0USLZUxwAXDtgvnhkFd3Cyxv6yCw39SenMsNO44puKxzSPKtt3MNzM+BxxdbBGH+7sBZ4Ayrlxienx7qx2Al8+MRFiuti93GaWPWIoRWtD88bpWa9T7c+LEFCvKu/321wY7U2o0WkzQgB616VzRJjIgOP2By7E+Y1/19Am/U7TLCxco7Gc5R2diVPFDfsz4eNR7UbDjThQtNy7rCxcEklYNyjuSHL3dg0oSgrh5h0Hfj0boHZaZDRzLxaemKLqY0m6UCaEIzKVReoP/+vKaFSb+OupQIDAQAB",
   "permissions": [
     "storage",
-    "offscreen"
+    "offscreen",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -25,14 +27,5 @@
   ],
   "action": {
     "default_popup": "popup.html"
-  },
-  "content_security_policy": {
-    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
-  },
-  "cross_origin_embedder_policy": {
-    "value": "require-corp"
-  },
-  "cross_origin_opener_policy": {
-    "value": "same-origin"
   }
 }

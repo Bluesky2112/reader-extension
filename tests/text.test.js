@@ -180,3 +180,49 @@ test('chunkForSpeech: a long unbroken token is emitted as its own chunk', () => 
   );
   assert.ok(chunks.includes(token), 'the token longer than max must be a chunk by itself');
 });
+
+// ---------------------------------------------------------------------------
+// punctuation preservation (the host turns `, . ? ! …` and newlines into real
+// pauses, so chunking must not eat them)
+// ---------------------------------------------------------------------------
+
+test('normalizeText: punctuation and paragraph newlines survive', () => {
+  const text = 'Một, hai; ba: bốn — năm. Sáu? Bảy! Tám…\nChín.';
+  assert.equal(normalizeText(text), text, 'normalisation must not rewrite punctuation');
+
+  for (const mark of [',', ';', ':', '—', '.', '?', '!', '…']) {
+    assert.ok(normalizeText(text).includes(mark), `punctuation ${mark} must survive normalisation`);
+  }
+  assert.ok(normalizeText(text).includes('\n'), 'a single newline must survive normalisation');
+  assert.equal(normalizeText('a\n\n\nb'), 'a\nb', 'blank lines collapse to one paragraph break, not to a space');
+});
+
+test('chunkForSpeech: concatenating the chunks reproduces the normalised input', () => {
+  // No newlines here, so the chunks join back to exactly the normalised input.
+  const text = 'Một, hai; ba: bốn — năm. Sáu? Bảy! Tám…';
+  const normalized = normalizeText(text);
+  const chunks = chunkForSpeech(text);
+
+  assert.ok(chunks.length > 0);
+  assert.equal(chunks.join(' '), normalized, 'chunking must be lossless');
+  for (const mark of [',', ';', ':', '—', '.', '?', '!', '…']) {
+    assert.ok(chunks.join(' ').includes(mark), `punctuation ${mark} must survive chunking`);
+  }
+});
+
+test('chunkForSpeech: newlines are boundaries, every other character is preserved', () => {
+  const text = 'Dòng một,\nDòng hai. Kết thúc…';
+  const normalized = normalizeText(text);
+  assert.ok(normalized.includes('\n'), 'the paragraph break exists before chunking');
+
+  const chunks = chunkForSpeech(text);
+  // lib/text.js documents newlines as sentence boundaries, so they become the
+  // single space that joins chunks; nothing else may change.
+  assert.equal(chunks.join(' '), normalized.replace(/\n+/gu, ' '), 'newlines become word separators, not lost text');
+  for (const mark of [',', '.', '…']) {
+    assert.ok(chunks.join(' ').includes(mark), `punctuation ${mark} must survive chunking`);
+  }
+  for (const chunk of chunks) {
+    assert.ok(!chunk.includes('\n'), 'a chunk must not keep a raw newline');
+  }
+});

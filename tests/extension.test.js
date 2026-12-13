@@ -2,21 +2,48 @@
 //
 // No browser and no network: every assertion reads files from disk relative to
 // the repository root (anchored with import.meta.url, never process.cwd()).
+//
+// Version 3.1.0 replaced the Piper/VITS WASM engine (deleted lib/piper/**,
+// vendor/**) with a Python native messaging host under host/. These checks pin
+// that contract: manifest v3 permissions, the offscreen document, the host
+// directory, and "no leftover Piper" across the shipped files.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createHash } from 'node:crypto';
+import { readFileSync, existsSync, readdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-import { DEFAULTS, PIPER_VOICES, HF_MIRRORS, MSG, TARGET, INIT_TOTAL_MS, SPEAK_WATCHDOG_MS } from '../lib/constants.js';
+import {
+  DEFAULTS,
+  ENGINES,
+  MSG,
+  SPEAK_WATCHDOG_MS,
+  TARGET,
+  clampRate,
+} from '../lib/constants.js';
+import { HOST_NAME } from '../lib/native.js';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const rel = (file) => path.relative(ROOT, file).split(path.sep).join('/');
 const read = (...parts) => readFileSync(path.join(ROOT, ...parts), 'utf8');
 const readJson = (...parts) => JSON.parse(read(...parts));
+const exists = (...parts) => existsSync(path.join(ROOT, ...parts));
 
-const IGNORE_DIRS = new Set(['node_modules', '.git', '.scratch', '.worktrees']);
+// `tests/` is excluded from the source scans: this file names the removed
+// modules on purpose. `.task/`/`.tm/` are task-manager metadata, not code.
+const IGNORE_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.scratch',
+  '.worktrees',
+  '__pycache__',
+  'tests',
+  '.task',
+  '.tm',
+  'backups',
+]);
 
 function walk(dir) {
   const files = [];
@@ -29,68 +56,246 @@ function walk(dir) {
   return files;
 }
 
-const isVendor = (file) => /(^|[\\/])vendor[\\/]/u.test(path.relative(ROOT, file));
 const isJs = (file) => /\.(?:js|mjs|cjs)$/iu.test(file);
 const isHtml = (file) => /\.html?$/iu.test(file);
 
+const manifest = readJson('manifest.json');
+const pkg = readJson('package.json');
+
+/** Paths of the engine removed in 3.1.0; nothing shipped may point at them. */
+const REMOVED_ENGINE = /lib\/piper|vendor\/(?:ort|piper)|why-piper\.html|piper_phonemize|ort\.wasm/iu;
+
 // ---------------------------------------------------------------------------
-// manifest
+// manifest: MV3 shape
 // ---------------------------------------------------------------------------
 
-test('manifest.json: valid MV3 manifest with existing entry files', () => {
-  const manifest = readJson('manifest.json');
-
+test('manifest.json: MV3, version 3.1.0, every declared entry file exists', () => {
   assert.equal(manifest.manifest_version, 3, 'manifest_version must be 3');
-  assert.ok(manifest.background && typeof manifest.background.service_worker === 'string');
-  assert.ok(existsSync(path.join(ROOT, manifest.background.service_worker)), 'service worker missing');
+  assert.equal(manifest.version, '3.1.0');
+  assert.equal(pkg.version, manifest.version, 'package.json and manifest.json versions must agree');
+  assert.equal(manifest.name, 'Read Aloud Lite');
+  assert.ok(manifest.description?.length > 20, 'description must not be empty');
+  assert.ok(Number(manifest.minimum_chrome_version) >= 116, 'offscreen documents need Chrome 116+');
 
-  // content scripts
+  // MV2 leftovers would make the load fail.
+  assert.ok(!('background' in manifest) || !('page' in manifest.background), 'MV3 has no background.page');
+  assert.ok(!manifest.background?.scripts, 'MV3 has no background.scripts');
+  assert.ok(!('browser_action' in manifest), 'browser_action is MV2');
+  assert.ok(!('page_action' in manifest), 'page_action is MV2');
+
+  // Service worker
+  assert.equal(typeof manifest.background?.service_worker, 'string');
+  assert.equal(manifest.background.type, 'module', 'the worker imports lib/*.js, so it must be a module');
+  assert.ok(exists(manifest.background.service_worker), `missing ${manifest.background.service_worker}`);
+
+  // Content script
   assert.ok(Array.isArray(manifest.content_scripts) && manifest.content_scripts.length > 0);
   for (const entry of manifest.content_scripts) {
+    assert.ok(Array.isArray(entry.matches) && entry.matches.length > 0, 'content script needs matches');
     for (const file of [...(entry.js || []), ...(entry.css || [])]) {
-      assert.ok(existsSync(path.join(ROOT, file)), `content script asset missing: ${file}`);
+      assert.ok(exists(file), `content script asset missing: ${file}`);
+    }
+  }
+  assert.ok(manifest.content_scripts.some((entry) => (entry.js || []).includes('content.js')));
+
+  // Popup + icons
+  assert.equal(typeof manifest.action?.default_popup, 'string');
+  assert.ok(exists(manifest.action.default_popup), `missing ${manifest.action.default_popup}`);
+  for (const [size, iconPath] of Object.entries(manifest.icons || {})) {
+    assert.ok(exists(iconPath), `icon ${size} missing: ${iconPath}`);
+  }
+
+  // Python is launched through the registry: the origin allow-list is derived
+  // from this key, so install.ps1 needs a real DER-encoded RSA public key.
+  assert.equal(typeof manifest.key, 'string', 'manifest.key keeps the extension id stable');
+  assert.doesNotMatch(manifest.key, /-----(?:BEGIN|END)/u, 'key must be base64, not a PEM block');
+  const der = Buffer.from(manifest.key, 'base64');
+  assert.ok(der.length > 200, 'key must decode to an RSA public key');
+  assert.deepEqual([...der.subarray(0, 2)], [0x30, 0x82], 'key must be DER SEQUENCE (long form)');
+});
+
+test('manifest permissions are exactly [storage, offscreen, nativeMessaging]', () => {
+  const { permissions } = manifest;
+  assert.ok(Array.isArray(permissions));
+  assert.deepEqual(
+    [...permissions].sort(),
+    ['nativeMessaging', 'offscreen', 'storage'],
+    'permissions must be exactly storage + offscreen + nativeMessaging',
+  );
+
+  // Nothing the extension does not use: every extra permission is a prompt.
+  for (const forbidden of ['activeTab', 'tabs', 'scripting', 'downloads', 'unlimitedStorage', 'webRequest', 'webRequestBlocking']) {
+    assert.ok(!permissions.includes(forbidden), `${forbidden} is not needed and must not be requested`);
+  }
+
+  // host_permissions is what lets the content script run on any page.
+  assert.ok(Array.isArray(manifest.host_permissions), 'host_permissions must be declared');
+  for (const pattern of manifest.host_permissions) {
+    assert.match(pattern, /^(?:<all_urls>|\*|https?):?/u, `bad host permission: ${pattern}`);
+  }
+});
+
+test('manifest CSP: self only, no wasm/remote leftovers', () => {
+  const csp = manifest.content_security_policy?.extension_pages;
+
+  // Piper needed `wasm-unsafe-eval`; the native host means no WASM runs in the
+  // browser at all, so the manifest may now rely on Chrome's MV3 default
+  // (`script-src 'self'; object-src 'self'`). If a policy is declared it must be
+  // at least as strict as that default.
+  if (typeof csp === 'string') {
+    assert.match(csp, /script-src\s+'self'/u, 'CSP script-src must be self');
+    assert.doesNotMatch(csp, /(?:wasm-)?unsafe-eval|unsafe-inline|https?:/u, 'CSP must not allow eval, inline or remote code');
+  }
+
+  // No script may come from the network, and no EVAL anywhere in the manifest.
+  assert.doesNotMatch(JSON.stringify(manifest), /(?:wasm-)?unsafe-eval/u, 'Piper needed wasm-unsafe-eval; nothing here evaluates WASM');
+
+  // Cross-origin isolation existed only for the threaded ORT runtime. Leaving
+  // it on breaks every page that embeds no CORP headers.
+  assert.ok(!('cross_origin_embedder_policy' in manifest), 'COEP belonged to the removed WASM runtime');
+  assert.ok(!('cross_origin_opener_policy' in manifest), 'COOP belonged to the removed WASM runtime');
+
+  // No web-accessible vendor bundles are shipped any more.
+  assert.ok(!('web_accessible_resources' in manifest), 'the extension exposes no bundled runtime assets');
+});
+
+test('manifest.json references nothing from the removed Piper engine', () => {
+  const text = JSON.stringify(manifest);
+  assert.doesNotMatch(text, REMOVED_ENGINE, 'manifest still points at a deleted Piper/vendor path');
+  assert.doesNotMatch(text, /\.onnx|\.wasm|\.data\b/u, 'the model/WASM runtime is not shipped in the extension');
+  assert.doesNotMatch(text, /piper/iu);
+});
+
+// ---------------------------------------------------------------------------
+// repository: the old engine is really gone
+// ---------------------------------------------------------------------------
+
+test('the removed engine directories and files no longer exist', () => {
+  assert.ok(!exists('lib', 'piper'), 'lib/piper/** was deleted');
+  assert.ok(!exists('vendor'), 'vendor/** was deleted');
+  assert.ok(!exists('docs', 'why-piper.html'), 'docs/why-piper.html was deleted');
+
+  // No bundled model or WASM runtime anywhere in the extension tree.
+  const binary = walk(ROOT).filter((file) => /\.(?:onnx|wasm|data)$/iu.test(file));
+  assert.deepEqual(binary.map(rel), [], 'the extension must not ship model/WASM blobs');
+});
+
+test('shipped JS/HTML/host files never reference the removed engine', () => {
+  const files = walk(ROOT).filter(
+    (file) => isJs(file) || isHtml(file) || /\.(?:py|ps1|cmd|json|txt)$/iu.test(file),
+  );
+  assert.ok(files.length > 10, 'expected to scan the shipped sources');
+
+  const violations = [];
+  for (const file of files) {
+    const name = rel(file);
+    // The docs (markdown) are checked separately: history is allowed there.
+    if (/\.md$/iu.test(name)) continue;
+    const text = readFileSync(file, 'utf8');
+    if (REMOVED_ENGINE.test(text)) violations.push(name);
+    if (/new\s+Worker\s*\(\s*['"]lib\/piper/iu.test(text)) violations.push(`${name} (spawns a Piper worker)`);
+  }
+  assert.deepEqual(violations, [], 'shipped files must not import or point at the deleted engine');
+});
+
+// ---------------------------------------------------------------------------
+// docs: history is fine, advertising deleted paths is not
+// ---------------------------------------------------------------------------
+
+test('docs may mention the old engine only as removed', () => {
+  const docs = walk(ROOT).filter((file) => /\.md$/iu.test(rel(file)));
+  assert.ok(docs.length > 0, 'expected at least one markdown doc');
+
+  const REMOVAL = /x[oó][áa]|\bremoved\b|\bdeleted\b|\bretired\b|no longer|kh[ôo]ng c[òo]n|thay th[ếe]/iu;
+  const problems = [];
+
+  for (const file of docs) {
+    const name = rel(file);
+    const lines = readFileSync(file, 'utf8').split(/\r?\n/u);
+    lines.forEach((line, index) => {
+      if (!REMOVED_ENGINE.test(line)) return;
+      const window = lines.slice(index, index + 3).join(' ');
+      if (!REMOVAL.test(window)) problems.push(`${name}:${index + 1}: ${line.trim()}`);
+    });
+
+    // A link is a promise that the file exists - point it at the history docs
+    // (docs/why-vieneu.md) instead of a deleted page.
+    for (const match of readFileSync(file, 'utf8').matchAll(/\]\(([^)\s]+)\)/gu)) {
+      if (!REMOVED_ENGINE.test(match[1])) continue;
+      const target = match[1].split('#')[0];
+      assert.ok(exists(target), `${name}: link to a deleted file: ${match[1]}`);
     }
   }
 
-  // popup
-  assert.ok(manifest.action && typeof manifest.action.default_popup === 'string');
-  assert.ok(existsSync(path.join(ROOT, manifest.action.default_popup)), 'default_popup missing');
+  assert.deepEqual(problems, [], 'every mention of a deleted engine path must say it was removed');
+});
 
-  // icons (optional but must exist when declared)
-  for (const [size, iconPath] of Object.entries(manifest.icons || {})) {
-    assert.ok(existsSync(path.join(ROOT, iconPath)), `icon ${size} missing: ${iconPath}`);
+// ---------------------------------------------------------------------------
+// native host package
+// ---------------------------------------------------------------------------
+
+test('host/ ships the installable native host package', () => {
+  const required = [
+    'host.py',
+    'tts_engine.py',
+    'launcher.cmd',
+    'install.ps1',
+    'uninstall.ps1',
+    'manifest.template.json',
+    'requirements.txt',
+  ];
+  for (const file of required) {
+    assert.ok(exists('host', file), `host/${file} is required to install the host`);
+    assert.ok(read('host', file).length > 0, `host/${file} must not be empty`);
   }
 
-  // cross-origin isolation is required for the threaded WASM runtime.
-  assert.equal(manifest.cross_origin_embedder_policy?.value, 'require-corp');
-  assert.equal(manifest.cross_origin_opener_policy?.value, 'same-origin');
-});
+  // The host manifest Chrome reads is generated from this template.
+  const template = readJson('host', 'manifest.template.json');
+  assert.equal(template.type, 'stdio', 'native messaging hosts are stdio processes');
+  assert.equal(typeof template.path, 'string', 'the launcher path is derived at install time');
+  assert.ok(Array.isArray(template.allowed_origins) && template.allowed_origins.length > 0);
+  for (const origin of template.allowed_origins) {
+    assert.match(origin, /^chrome-extension:\/\//u, `bad allowed origin: ${origin}`);
+  }
+  assert.ok('name' in template && 'path' in template, 'name/path are placeholders filled by install.ps1');
+  assert.doesNotMatch(JSON.stringify(template), /piper/iu, 'the host manifest must not mention Piper');
 
-test('manifest CSP allows wasm-unsafe-eval and only self scripts', () => {
-  const csp = readJson('manifest.json').content_security_policy?.extension_pages || '';
-  assert.match(csp, /wasm-unsafe-eval/u, 'CSP must allow wasm-unsafe-eval');
-  assert.match(csp, /script-src\s+'self'/u, 'CSP script-src must be self');
-});
-
-test('manifest permissions are exactly storage + offscreen (no activeTab)', () => {
-  const { permissions } = readJson('manifest.json');
-  assert.ok(Array.isArray(permissions), 'permissions must be an array');
-  assert.deepEqual(
-    [...permissions].sort(),
-    ['offscreen', 'storage'],
-    'permissions must be exactly [storage, offscreen]',
+  // install.ps1 must register the name the extension connects to.
+  assert.match(
+    read('host', 'install.ps1'),
+    new RegExp(`(?:\\$HostName\\s*=\\s*['"]|)${HOST_NAME.replace(/\./gu, '\\.')}`, 'u'),
+    `install.ps1 must register ${HOST_NAME}`,
   );
-  assert.ok(!permissions.includes('activeTab'), 'activeTab was removed and must not come back');
+
+  // .. and uninstall.ps1 must be able to remove it again.
+  assert.match(read('host', 'uninstall.ps1'), /com\.readaloudlite\.host|HOST_NAME|\$HostName/u);
+});
+
+test('host/tts_engine.py is a pure local engine (no remote fetch of the model)', () => {
+  const engine = read('host', 'tts_engine.py');
+
+  // 48 kHz VieNeu v3 Turbo, Vietnamese voices from the user's own install.
+  assert.match(engine, /^SAMPLE_RATE\s*=\s*48_000$/mu);
+  assert.match(engine, /^DEFAULT_VOICE\s*=\s*"Adam bựa"$/mu);
+  assert.match(engine, /^MAX_TEXT\s*=\s*20_000$/mu);
+
+  // The old engine downloaded models from HuggingFace; that is gone.
+  assert.doesNotMatch(engine, /https?:\/\/[^\s"']*piper|hf\.co|huggingface\.co\/[^\s"']*\.onnx/iu);
 });
 
 // ---------------------------------------------------------------------------
-// offscreen document wiring
+// offscreen document (audio + native port)
 // ---------------------------------------------------------------------------
 
-test('offscreen.html exists and is referenced by background.js', () => {
-  assert.ok(existsSync(path.join(ROOT, 'offscreen.html')), 'offscreen.html missing');
+test('offscreen.html exists, is a module, and background.js creates it for audio', () => {
+  assert.ok(exists('offscreen.html'));
+  assert.match(read('offscreen.html'), /<script[^>]+type=["']module["'][^>]+src=["']offscreen\.js["']/iu);
+
   const background = read('background.js');
-  assert.match(background, /offscreen\.html/u, 'background.js must reference offscreen.html');
+  assert.match(background, /offscreen\.html/u, 'background.js must know the offscreen URL');
+  assert.match(background, /chrome\.offscreen\s*\.\s*createDocument\s*\(/u, 'background.js must create the document');
+  assert.match(background, /['"]AUDIO_PLAYBACK['"]/u, 'the offscreen reason must be AUDIO_PLAYBACK');
+  assert.doesNotMatch(background, /['"]WORKERS['"]/u, 'WORKERS was only needed by the removed WASM engine');
 });
 
 test('MV3 offscreen document never touches chrome.storage; background supplies settings', () => {
@@ -113,118 +318,216 @@ test('MV3 offscreen document never touches chrome.storage; background supplies s
     /chrome\.storage/u,
     'offscreen.js must not reference chrome.storage (undefined in offscreen documents)',
   );
-  assert.match(
-    background,
-    /chrome\.storage\.sync\.get/u,
-    'background.js must read settings from chrome.storage.sync before forwarding',
-  );
-  assert.match(
-    background,
-    /\bsettings\b/u,
-    'background.js must forward the resolved settings to the offscreen document',
-  );
+  assert.match(background, /chrome\.storage\.sync\.get\s*\(/u, 'background.js must read settings from chrome.storage.sync');
+  assert.match(background, /settings\s*=\s*await\s+readSettings\s*\(/u, 'background.js must attach the settings snapshot');
+  assert.match(offscreen, /message\?\.settings/u, 'offscreen.js must merge the forwarded settings');
 });
 
-// ---------------------------------------------------------------------------
-// worker / content-script wiring
-// ---------------------------------------------------------------------------
+test('the native port lives in the service worker and frames are relayed to the offscreen document', () => {
+  // Chromium gives offscreen documents only the chrome.runtime messaging subset:
+  // `typeof chrome.runtime.connectNative` is 'function' in the service worker and
+  // in extension pages, and 'undefined' in offscreen.html (tests/e2e/edge-native.mjs
+  // proves that per run). So the port must live in background.js and every host
+  // frame reaches the player as a MSG.NATIVE_FRAME message.
+  const background = read('background.js');
+  const offscreen = read('offscreen.js');
 
-test('background.js forwards settings for the right messages and retries safely', () => {
+  assert.match(background, /chrome\.runtime\.connectNative\s*\(\s*HOST_NAME\s*\)/u, 'the service worker must open the port');
+
+  // The offscreen document documents the restriction in comments, so strip those
+  // before asserting the call is really absent (the same rule the chrome.storage
+  // guard uses).
+  const stripJsComments = (source) =>
+    source
+      .replace(/\/\*[\s\S]*?\*\//gu, ' ')
+      .replace(/(^|[^:])\/\/[^\n\r]*/gu, '$1');
+  assert.doesNotMatch(
+    stripJsComments(offscreen),
+    /chrome\.runtime\.connectNative/u,
+    'offscreen documents cannot use native messaging',
+  );
+
+  // Speak request: exactly the fields host.py reads.
+  const speakAt = background.indexOf("type: 'speak'");
+  assert.ok(speakAt >= 0, "background.js must post a 'speak' frame");
+  const speak = background.slice(speakAt, speakAt + 300);
+  assert.match(speak, /\brequest_id\s*:/u, 'speak frame is missing request_id');
+  assert.match(speak, /\btext\b/u, 'speak frame is missing text');
+  assert.match(speak, /\bvoice_id\s*:/u, 'speak frame is missing voice_id');
+  assert.match(speak, /\bspeed\s*:/u, 'speak frame is missing speed');
+
+  // Stop: the offscreen document asks the worker, the worker tells the host.
+  assert.match(offscreen, /type:\s*MSG\.NATIVE_STOP/u, 'cancelActive must ask background.js to stop');
+  assert.match(background, /postHost\(\s*\{\s*type:\s*'stop'/u, 'background.js must forward stop to the host');
+
+  // Frame relay in both directions.
+  assert.match(background, /type:\s*MSG\.NATIVE_FRAME/u, 'background.js must relay host frames');
+  assert.match(background, /target:\s*TARGET\.OFFSCREEN/u, 'host frames are addressed to the offscreen document');
+  assert.match(offscreen, /case MSG\.NATIVE_FRAME:/u, 'offscreen.js must consume the relayed frames');
+  for (const message of ['NATIVE_SPEAK', 'NATIVE_STOP', 'NATIVE_VOICES', 'NATIVE_STATUS', 'NATIVE_WARM']) {
+    assert.match(offscreen, new RegExp(`MSG\\.${message}\\b`, 'u'), `offscreen.js must use MSG.${message}`);
+    assert.match(background, new RegExp(`case MSG\\.${message}:`, 'u'), `background.js must handle MSG.${message}`);
+  }
+
+  // Only extension pages may drive the host: a content script reports a tab.
+  assert.match(background, /isExtensionPage\s*\(/u, 'native messages must be restricted to extension pages');
+
+  // Frames arrive out of order after a reconnect/cancel: play them in `seq`
+  // order, one decode at a time.
+  assert.match(offscreen, /active\.inbox\.set\(\s*message\.seq\s*,\s*message\s*\)/u, 'frames must be buffered by seq');
+  assert.match(offscreen, /while\s*\(\s*active\.inbox\.has\(\s*active\.nextSeq\s*\)\s*\)/u, 'frames must be drained in seq order');
+  assert.match(offscreen, /active\.decodeChain\s*=\s*active\.decodeChain\s*\.then/u, 'decoding must be serialised');
+
+  // Terminal frames.
+  assert.match(offscreen, /message\.done\s*===\s*true/u, 'a done frame finishes the read');
+  assert.match(offscreen, /if\s*\(\s*code\s*===\s*'CANCELLED'\s*\)\s*return/u, 'a stop we asked for is not an error');
+  assert.match(offscreen, /MODEL_MISSING/u, 'host-level errors must recognise a missing model');
+  assert.match(offscreen, /startSystem\s*\(\s*base\s*,\s*reason\s*\)/u, 'engine "auto" must fall back to the OS voice');
+});
+
+test('background.js forwards settings only for the messages that need them', () => {
   const source = read('background.js');
 
   const setLiteral = source.match(/NEEDS_SETTINGS\s*=\s*new\s+Set\(\s*\[([^\]]*)\]/u);
   assert.ok(setLiteral, 'background.js must declare NEEDS_SETTINGS as a Set literal');
   const body = setLiteral[1];
-  for (const key of ['SPEAK', 'WARM', 'MODEL_DOWNLOAD', 'MODEL_REMOVE']) {
-    assert.ok(
-      new RegExp(`\\b${key}\\b`, 'u').test(body) || body.includes(MSG[key]),
-      `NEEDS_SETTINGS must include MSG.${key} (${MSG[key]})`,
-    );
+  for (const key of ['SPEAK', 'WARM']) {
+    assert.match(body, new RegExp(`\\b${key}\\b`, 'u'), `NEEDS_SETTINGS must include MSG.${key}`);
+  }
+  // STATUS/VOICES/STOP are cheap and must not re-read storage on every call.
+  for (const key of ['STOP', 'STATUS', 'VOICES']) {
+    assert.doesNotMatch(body, new RegExp(`\\b${key}\\b`, 'u'), `NEEDS_SETTINGS must not include MSG.${key}`);
   }
 
+  // The engine mode survives a settings round-trip.
+  assert.match(source, /\.\.\.DEFAULTS/u, 'background.js must merge settings over DEFAULTS');
+
   // The retry regex only covers connection-establishment races; retrying a
-  // closed message port would repeat work that already completed. Strip line
-  // comments first: the source documents the excluded string in a comment.
+  // closed message port would repeat work that already completed.
   const codeLines = source.split(/\r?\n/u).filter((line) => !line.trimStart().startsWith('//'));
-  const retryRegexLine = codeLines.find((line) =>
-    /\/[^/\n]*Receiving end does not exist[^/\n]*\/[a-z]*/u.test(line),
-  );
+  const retryRegexLine = codeLines.find((line) => /\/[^/\n]*Receiving end does not exist[^/\n]*\/[a-z]*/u.test(line));
   assert.ok(retryRegexLine, 'background.js must retry on a "Receiving end does not exist" regex literal');
+  assert.match(retryRegexLine, /Could not establish connection/u, 'the generic connection race is the same failure');
   assert.doesNotMatch(retryRegexLine, /message port closed/iu, 'retry regex must not include "message port closed"');
-  // The same condition may also cover the generic connection race.
-  assert.match(retryRegexLine, /Receiving end does not exist/u);
 });
+
+// ---------------------------------------------------------------------------
+// content script / popup
+// ---------------------------------------------------------------------------
 
 test('content.js literals match TARGET/MSG from lib/constants.js', () => {
   // Content scripts cannot import ES modules, so content.js repeats the
   // message/target strings. This guards those literals against drift.
   const source = read('content.js');
-  const quote = '[\'"`]';
-  const quoted = (value) => new RegExp(quote + value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') + quote, 'u');
+  const quoted = (value) => new RegExp(`['"\`]${value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}['"\`]`, 'u');
 
   for (const [name, value] of [
     ['TARGET.BACKGROUND', TARGET.BACKGROUND],
     ['TARGET.UI', TARGET.UI],
     ['MSG.SPEAK', MSG.SPEAK],
     ['MSG.STOP', MSG.STOP],
+    ['MSG.WARM', MSG.WARM],
   ]) {
     assert.match(source, quoted(value), `content.js must use the literal '${value}' (${name})`);
   }
+
+  // The removed download UI must not come back.
+  assert.doesNotMatch(source, /MODEL_DOWNLOAD|MODEL_REMOVE|INSTALL_MODEL/iu);
 });
 
-test('offscreen.js handles worker crashes and a stalled initialisation', () => {
-  const source = read('offscreen.js');
-  assert.match(source, /synthWorker\.addEventListener\(\s*['"]error['"]/u, "missing synthWorker 'error' listener");
-  assert.match(source, /synthWorker\.addEventListener\(\s*['"]messageerror['"]/u, "missing synthWorker 'messageerror' listener");
-  assert.match(source, /\bINIT_TOTAL_MS\b/u, 'offscreen.js must bound initialisation with INIT_TOTAL_MS');
-  assert.equal(typeof INIT_TOTAL_MS, 'number', 'INIT_TOTAL_MS must be exported by lib/constants.js');
-  assert.ok(INIT_TOTAL_MS > 0, 'INIT_TOTAL_MS must be positive');
+test('watchdog: constants stay in sync and the callback cancels playback', () => {
+  assert.equal(SPEAK_WATCHDOG_MS, 35_000);
+
+  const source = read('content.js');
+  const literal = source.match(/\bSPEAK_WATCHDOG_MS\s*=\s*([0-9][0-9_]*)\s*;/u);
+  assert.ok(literal, 'content.js must define a SPEAK_WATCHDOG_MS literal');
+  assert.equal(
+    Number(literal[1].replace(/_/gu, '')),
+    SPEAK_WATCHDOG_MS,
+    'content.js watchdog literal must equal the exported constant',
+  );
+
+  const block = source.match(/setTimeout\(\s*\(\)\s*=>\s*\{([\s\S]*?)\}\s*,\s*SPEAK_WATCHDOG_MS\s*\)/u);
+  assert.ok(block, 'content.js must arm the watchdog with setTimeout(..., SPEAK_WATCHDOG_MS)');
+  assert.match(block[1], /\bstopReading\s*\(/u, 'watchdog must call stopReading(), not just hide the UI');
+});
+
+test('popup.js persists every setting it edits', () => {
+  const source = read('popup.js');
+
+  // Settings shape comes from DEFAULTS, never from ad-hoc literals.
+  assert.match(source, /chrome\.storage\.sync\.get\(\s*DEFAULTS\s*\)/u, 'popup.js must read the documented defaults');
+  for (const key of ['isEnabled', 'engine', 'voiceId', 'systemVoiceName', 'preload', 'rate']) {
+    assert.match(
+      source,
+      new RegExp(`chrome\\.storage\\.sync\\.set\\(\\s*\\{[^}]*\\b${key}\\b`, 'u'),
+      `popup.js must persist ${key}`,
+    );
+  }
+
+  // Engine options come from ENGINES, the slider from clampRate().
+  assert.match(source, /ENGINES|\[\s*'auto'\s*,\s*'native'\s*,\s*'system'\s*\]/u);
+  assert.match(source, /clampRate\s*\(/u, 'the rate slider must be clamped by lib/constants.js');
+
+  const html = read('popup.html');
+  const slider = html.match(/<input[^>]+id=["']rate["'][^>]*>/iu);
+  assert.ok(slider, 'popup.html must have the rate slider');
+  assert.match(slider[0], /min=["']0\.5["']/u, 'slider minimum must match the clamp');
+  assert.match(slider[0], /max=["']2["']/u, 'slider maximum must match the clamp');
+  assert.equal(clampRate(0.5), 0.5);
+  assert.equal(clampRate(2), 2);
+
+  // Voice catalogue is whatever the host reports (25 voices on a default install).
+  assert.match(source, /MSG\.VOICES/u, 'popup.js must ask for the host catalogue');
+  assert.match(source, /offline/u, 'popup.js must show the offline badge from the host payload');
+});
+
+test('popup "install host" link points at a shipped doc', () => {
+  const source = read('popup.js');
+  const match = source.match(/getURL\(\s*['"]([^'"]+)['"]\s*\)/u);
+  assert.ok(match, 'popup.js must resolve its docs link through chrome.runtime.getURL');
+
+  const target = match[1];
+  assert.ok(exists(target), `popup links to a missing file: ${target}`);
+  assert.match(target, /\.md$/u, 'the install hint is a markdown doc');
+  assert.doesNotMatch(target, REMOVED_ENGINE, 'the docs link must not point at the deleted Piper page');
 });
 
 // ---------------------------------------------------------------------------
-// HTML script references
+// HTML / module graph
 // ---------------------------------------------------------------------------
 
-test('HTML script tags are local, existing files (no remote scripts)', () => {
-  const scriptRe = /<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>/giu;
+test('HTML script tags are local, existing modules (no remote scripts)', () => {
+  const scriptRe = /<script\b([^>]*)>/giu;
+  const srcRe = /\bsrc\s*=\s*["']([^"']+)["']/iu;
   const htmlFiles = walk(ROOT).filter(isHtml);
+  assert.ok(htmlFiles.length >= 2, 'popup.html and offscreen.html must exist');
 
+  let seen = 0;
   for (const file of htmlFiles) {
     const html = readFileSync(file, 'utf8');
     for (const match of html.matchAll(scriptRe)) {
-      const src = match[1];
-      assert.ok(
-        !/^(?:https?:)?\/\//iu.test(src),
-        `${rel(file)}: refuses remote script "${src}"`,
-      );
+      const attrs = match[1];
+      const src = attrs.match(srcRe)?.[1];
+      if (!src) continue; // inline script: none allowed, checked below
+      seen += 1;
+      assert.ok(!/^(?:https?:)?\/\//iu.test(src), `${rel(file)}: refuses remote script "${src}"`);
       const target = path.resolve(path.dirname(file), src);
       assert.ok(existsSync(target), `${rel(file)}: script "${src}" does not exist`);
+      assert.match(attrs, /\btype\s*=\s*["']module["']/iu, `${rel(file)}: "${src}" imports ESM, so type=module is required`);
     }
+    assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>[\s\S]*?[^\s<][\s\S]*?<\/script>/iu, `${rel(file)}: inline scripts are not allowed`);
   }
-
-  // The two modules that must be present.
-  assert.match(read('popup.html'), /src\s*=\s*["']popup\.js["']/iu);
-  assert.match(read('offscreen.html'), /src\s*=\s*["']offscreen\.js["']/iu);
+  assert.equal(seen, 2, 'exactly popup.html and offscreen.html load one module each');
 });
 
-// ---------------------------------------------------------------------------
-// relative imports
-// ---------------------------------------------------------------------------
-
 test('every relative import / new URL() resolves to an existing file', () => {
-  const files = walk(ROOT).filter((file) => isJs(file) && !isVendor(file));
+  const files = walk(ROOT).filter(isJs);
 
   const resolveSpecifier = (file, spec) => {
     const clean = spec.split(/[?#]/u)[0];
     const target = path.resolve(path.dirname(file), clean);
-    if (clean.endsWith('/')) {
-      assert.ok(
-        existsSync(target) && statSync(target).isDirectory(),
-        `${rel(file)}: cannot resolve directory "${spec}"`,
-      );
-    } else {
-      assert.ok(existsSync(target), `${rel(file)}: cannot resolve "${spec}" -> ${rel(target)}`);
-    }
+    assert.ok(existsSync(target), `${rel(file)}: cannot resolve "${spec}" -> ${rel(target)}`);
   };
 
   const fromRe = /\bfrom\s*['"](\.[^'"]+)['"]/gu;
@@ -250,37 +553,20 @@ test('every relative import / new URL() resolves to an existing file', () => {
   assert.ok(checked > 0, 'expected to find relative imports to verify');
 });
 
-// ---------------------------------------------------------------------------
-// vendored runtime assets
-// ---------------------------------------------------------------------------
+test('no shipped file loads anything from the network', () => {
+  // 3.1.0 is fully local: no model download, no CDN, no analytics endpoint.
+  const shipped = walk(ROOT).filter((file) => isJs(file) || isHtml(file));
+  const offenders = [];
 
-test('vendor runtime files referenced by engine.js and THIRD_PARTY.md exist', () => {
-  const explicit = [
-    'vendor/ort/ort.wasm.min.mjs',
-    'vendor/piper/piper_phonemize.js',
-    'vendor/piper/piper_phonemize.wasm',
-    'vendor/piper/piper_phonemize.data',
-  ];
-  for (const file of explicit) {
-    assert.ok(existsSync(path.join(ROOT, file)), `required vendor file missing: ${file}`);
-    assert.ok(read('lib/piper/engine.js').includes(path.basename(file)) || file.startsWith('vendor/ort/'), `${file} not referenced`);
+  for (const file of shipped) {
+    const text = readFileSync(file, 'utf8');
+    for (const match of text.matchAll(/https?:\/\/[^\s"'`)]+/gu)) {
+      // A bare "http://" inside a comment is still suspicious: keep it strict.
+      offenders.push(`${rel(file)}: ${match[0]}`);
+    }
   }
 
-  const third = read('vendor/THIRD_PARTY.md');
-  const declared = [...third.matchAll(/`(vendor\/[^`]+)`/gu)].map((match) => match[1]);
-  assert.ok(declared.length >= 4, 'THIRD_PARTY.md should declare the bundled files');
-  for (const file of declared) {
-    assert.ok(existsSync(path.join(ROOT, file)), `THIRD_PARTY.md declares missing file: ${file}`);
-  }
-});
-
-test('vendor licences and the GPL-3.0 source offer are present', () => {
-  for (const file of ['vendor/ort/LICENSE', 'vendor/piper/LICENSE.espeak-ng']) {
-    assert.ok(existsSync(path.join(ROOT, file)), `missing bundled licence: ${file}`);
-  }
-  const third = read('vendor/THIRD_PARTY.md');
-  assert.match(third, /GPL-3\.0/u, 'THIRD_PARTY.md must mention GPL-3.0');
-  assert.match(third, /corresponding source|source offer/iu, 'THIRD_PARTY.md must include a source offer');
+  assert.deepEqual(offenders, [], 'shipped JS/HTML must not contain remote URLs');
 });
 
 // ---------------------------------------------------------------------------
@@ -288,7 +574,6 @@ test('vendor licences and the GPL-3.0 source offer are present', () => {
 // ---------------------------------------------------------------------------
 
 test('package.json: ESM project with a node --test script', () => {
-  const pkg = readJson('package.json');
   assert.equal(pkg.type, 'module', 'package must be type=module');
   assert.equal(typeof pkg.scripts?.test, 'string', 'package must define scripts.test');
   assert.match(pkg.scripts.test, /node\s+--test/u, 'test script must use node --test');
@@ -296,218 +581,151 @@ test('package.json: ESM project with a node --test script', () => {
 });
 
 // ---------------------------------------------------------------------------
-// constants integrity (extension-facing)
+// settings contract used by the manifest-facing code
 // ---------------------------------------------------------------------------
 
-test('constants: default voice and model metadata are internally consistent', () => {
-  assert.ok(DEFAULTS.voiceId in PIPER_VOICES, 'DEFAULTS.voiceId must be a known voice');
+test('constants the manifest relies on stay consistent', () => {
+  assert.ok(ENGINES.includes(DEFAULTS.engine), 'DEFAULTS.engine must be a known mode');
+  assert.ok(DEFAULTS.preload === true, 'preload defaults to on (model warm at browser start)');
 
-  for (const [id, voice] of Object.entries(PIPER_VOICES)) {
-    assert.ok(voice.path.endsWith('.onnx'), `${id}: model path must end with .onnx`);
-  }
-  assert.ok(PIPER_VOICES[DEFAULTS.voiceId].bytes > 0, 'default voice needs a positive byte size');
-
-  for (const mirror of HF_MIRRORS) {
-    assert.match(mirror, /^https:\/\//u, `mirror must be https: ${mirror}`);
-    assert.match(mirror, /piper-voices\/resolve\/[^/]+$/u, `mirror must end with a piper-voices resolve path: ${mirror}`);
-  }
+  // background.js migrates the Piper-era values instead of keeping them.
+  const background = read('background.js');
+  assert.match(background, /stored\.engine\s*===\s*'neural'/u, "legacy engine 'neural' must be migrated");
+  assert.match(background, /DEFAULT_VOICE_ID/u, 'legacy Piper voice ids must fall back to the VieNeu default');
 });
 
 // ---------------------------------------------------------------------------
-// engine model/config URLs (regression: .onnx.onnx)
+// native host integration: stable id, removed helper, popup and warm path
 // ---------------------------------------------------------------------------
 
-test('engine builds model/config URLs without duplicating .onnx', async () => {
-  // Regression guard for the bug where engine.js called
-  // `_ensureFile('.onnx.json')` / `_ensureFile('.onnx')` even though
-  // cache.fileName already appends `.onnx` and voice.path already ends in
-  // `.onnx`, producing `...medium.onnx.onnx` / `...medium.onnx.onnx.json` (404).
-  //
-  // Prefer behaviour: when the coder exports a pure `voiceUrls(voice)` helper,
-  // exercise it directly. Importing engine.js is best-effort only because it
-  // pulls in the ORT/piper vendor modules at top level; if that import cannot
-  // be evaluated in Node we fall back to the (safer) static source checks.
-  const engineSource = read('lib/piper/engine.js');
-  const exportsHelper = /export\s+(?:async\s+)?(?:function\s+voiceUrls|const\s+voiceUrls|\{[^}]*\bvoiceUrls\b)/u.test(
-    engineSource,
+test('manifest key: a 294-byte DER public key yields the registry extension id', () => {
+  // The id in the host manifest's allowed_origins is derived from this key, so
+  // both sides must agree without hardcoding the id in the host installer.
+  const der = Buffer.from(manifest.key, 'base64');
+  assert.equal(der.length, 294, 'the shipped key is a 294-byte RSA SPKI DER');
+  assert.deepEqual([...der.subarray(0, 2)], [0x30, 0x82], 'DER SEQUENCE, long form');
+
+  const hash = createHash('sha256').update(der).digest();
+  const alphabet = 'abcdefghijklmnop';
+  let id = '';
+  for (let i = 0; i < 16; i += 1) id += alphabet[hash[i] >> 4] + alphabet[hash[i] & 15];
+
+  assert.match(id, /^[a-p]{32}$/u, 'a Chrome extension id is 32 chars from a-p');
+  assert.equal(id, 'pdmeknndpimcnadgifpdenmonhpdnbfe', 'the registry allowed_origins is derived from this id');
+
+  // When the host is installed on this machine, prove the registry agrees.
+  const nativeManifest = path.join(
+    process.env.LOCALAPPDATA || '',
+    'ReadAloudLite',
+    'native',
+    `${HOST_NAME}.json`,
   );
-
-  if (exportsHelper) {
-    let helper = null;
-    try {
-      const mod = await import(pathToFileURL(path.join(ROOT, 'lib', 'piper', 'engine.js')).href);
-      if (typeof mod?.voiceUrls === 'function') helper = mod.voiceUrls;
-    } catch {
-      helper = null; // vendor modules are browser-only; fall through to static checks
-    }
-
-    if (helper) {
-      for (const [id, voice] of Object.entries(PIPER_VOICES)) {
-        const urls = helper(voice) || {};
-        const model = String(urls.model ?? urls.modelUrl ?? urls[0] ?? '');
-        const config = String(urls.config ?? urls.configUrl ?? urls[1] ?? '');
-
-        assert.match(model, /^https:\/\//u, `${id}: model URL must be https (got ${model})`);
-        assert.match(config, /^https:\/\//u, `${id}: config URL must be https (got ${config})`);
-        assert.ok(model.endsWith(voice.path), `${id}: model URL must end with voice.path (got ${model})`);
-        assert.ok(
-          config.endsWith(`${voice.path}.json`),
-          `${id}: config URL must end with \${voice.path}.json (got ${config})`,
-        );
-        assert.ok(!model.includes('.onnx.onnx'), `${id}: model URL duplicates .onnx (got ${model})`);
-        assert.ok(!config.includes('.onnx.onnx'), `${id}: config URL duplicates .onnx (got ${config})`);
-      }
-      return; // behaviour branch verified
-    }
+  if (existsSync(nativeManifest)) {
+    const host = JSON.parse(readFileSync(nativeManifest, 'utf8'));
+    assert.equal(host.name, HOST_NAME, 'the host manifest name must match lib/native.js');
+    assert.ok(
+      host.allowed_origins.includes(`chrome-extension://${id}/`),
+      `allowed_origins must contain chrome-extension://${id}/`,
+    );
+    assert.ok(
+      /\.(?:cmd|exe)$/iu.test(host.path),
+      `the host path must be an executable launcher Chrome can spawn (got ${host.path})`,
+    );
   }
-
-  // Static fallback: cache.fileName appends `.onnx`, so the engine must pass ''
-  // for the model and '.json' for the config.
-  assert.doesNotMatch(engineSource, /\.onnx\.onnx/u, 'engine.js must not build .onnx.onnx URLs');
-  assert.match(
-    engineSource,
-    /_ensureFile\(\s*['"]\.json['"]/u,
-    "config must be fetched with _ensureFile('.json') (fileName already adds .onnx)",
-  );
-  assert.match(
-    engineSource,
-    /_ensureFile\(\s*['"]['"]/u,
-    "model must be fetched with _ensureFile('') (fileName already adds .onnx / voice.path ends in .onnx)",
-  );
-
-  // cache.fileName keeps owning the `.onnx` suffix.
-  assert.match(
-    read('lib/piper/cache.js'),
-    /`\$\{voiceId\}\.onnx\$\{ext\}`/u,
-    'cache.fileName must still append .onnx to the voice id',
-  );
 });
 
-// ---------------------------------------------------------------------------
-// docs must not advertise a voice that is not shipped
-// ---------------------------------------------------------------------------
-
-test('README/docs only advertise shipped voices (excluded ones must be marked)', () => {
-  // An unshipped voice is tolerated when it is clearly presented as excluded.
-  // Keep this lenient so ordinary wording changes in the docs do not fail a
-  // static gate; a positively-advertised unknown voice still fails.
-  const EXCLUDE = /(không|loại|bỏ|excluded|not\s+(?:included|shipped|used|supported))/iu;
-  const idRe = /vi_VN-[A-Za-z0-9_.-]+/gu;
-
-  for (const file of ['README.md', 'docs/why-piper.html']) {
-    const text = read(file);
-    const lines = text.split(/\r?\n/u);
-    const ids = new Set([...text.matchAll(idRe)].map((match) => match[0]));
-
-    for (const id of ids) {
-      if (id in PIPER_VOICES) continue;
-      const lineIndexes = lines
-        .map((line, index) => (line.includes(id) ? index : -1))
-        .filter((index) => index >= 0);
-      const markedExcluded = lineIndexes.some(
-        (index) => EXCLUDE.test(lines[index]) || EXCLUDE.test(lines[index + 1] || ''),
-      );
-      assert.ok(
-        markedExcluded,
-        `${file}: "${id}" is advertised but not in PIPER_VOICES and is not marked as excluded`,
-      );
-    }
-  }
-
-  // The recommended default voice must actually be documented in the README.
-  assert.ok(read('README.md').includes(DEFAULTS.voiceId), `README.md must mention ${DEFAULTS.voiceId}`);
+test('the removed lib/wav.js helper is gone and nothing imports it', () => {
+  assert.ok(!exists('lib', 'wav.js'), 'lib/wav.js belonged to the removed WASM engine');
+  const shipped = walk(ROOT).filter((file) => isJs(file) || isHtml(file));
+  const offenders = shipped.filter((file) => /(?:^|[\\/])wav\.js/u.test(readFileSync(file, 'utf8')));
+  assert.deepEqual(offenders.map(rel), [], 'no shipped file may import lib/wav.js');
 });
 
-// ---------------------------------------------------------------------------
-// final hardening regressions
-// ---------------------------------------------------------------------------
-
-test('watchdog: constants stay in sync and the callback cancels playback', () => {
-  assert.equal(SPEAK_WATCHDOG_MS, 35_000, 'SPEAK_WATCHDOG_MS must be 35_000');
-  assert.equal(INIT_TOTAL_MS, 180_000, 'INIT_TOTAL_MS must be 180_000');
-
+test('content.js selection normalisation keeps punctuation and paragraph newlines', () => {
   const source = read('content.js');
-  const literal = source.match(/\bSPEAK_WATCHDOG_MS\s*=\s*([0-9][0-9_]*)\s*;/u);
-  assert.ok(literal, 'content.js must define a SPEAK_WATCHDOG_MS literal');
+
+  // The normaliser is executed, not pattern-matched: punctuation and newlines
+  // are what make the host insert real pauses, so collapsing them would be a
+  // silent quality regression.
+  const marker = "const raw = String(selection ?? '')";
+  const start = source.indexOf(marker);
+  assert.ok(start >= 0, 'content.js must normalise the selection into `raw`');
+  const end = source.indexOf(';', start);
+  assert.ok(end > start, 'the normaliser expression must terminate');
+  const expression = source.slice(start + 'const raw = '.length, end);
+  const normalise = new Function('selection', `return ${expression};`);
+
   assert.equal(
-    Number(literal[1].replace(/_/gu, '')),
-    SPEAK_WATCHDOG_MS,
-    'content.js watchdog literal must equal the exported constant',
+    normalise('  Xin chào,\u00a0bạn.  Dòng thứ hai?\n\nĐoạn ba!\tCuối…  '),
+    'Xin chào, bạn. Dòng thứ hai?\nĐoạn ba! Cuối…',
+    'NBSP -> space, runs of spaces collapse, blank lines -> one newline, punctuation survives',
   );
+  assert.equal(normalise('a\nb'), 'a\nb', 'a single newline (paragraph hint) must survive');
+  assert.equal(normalise('a, b; c: d — e.'), 'a, b; c: d — e.', 'punctuation must not be stripped');
+  for (const mark of [',', '.', '?', '!', '…']) {
+    assert.ok(normalise(`x${mark}`).includes(mark), `punctuation ${mark} must survive normalisation`);
+  }
 
-  const block = source.match(/setTimeout\(\s*\(\)\s*=>\s*\{([\s\S]*?)\}\s*,\s*SPEAK_WATCHDOG_MS\s*\)/u);
-  assert.ok(block, 'content.js must arm the watchdog with setTimeout(..., SPEAK_WATCHDOG_MS)');
+  // The normaliser is on the mouseup hot path.
+  assert.match(source, /function onMouseUp[\s\S]{0,600}selectedText\(\)/u);
+});
+
+test('popup renders the host voice catalogue, the preload switch and three engine modes', () => {
+  const html = read('popup.html');
+
+  // Engine modes come from lib/constants.js; the select is the only <option> list.
+  const options = [...html.matchAll(/<option\s+value=["']([^"']+)["']/gu)].map((match) => match[1]);
+  assert.deepEqual(options, ENGINES, 'popup must offer exactly auto|native|system');
+
+  const preload = html.match(/<input[^>]*id=["']preloadToggle["'][^>]*>/u)?.[0];
+  assert.ok(preload, 'popup.html must have the preload checkbox (#preloadToggle)');
+  assert.match(preload, /type=["']checkbox["']/u, 'the preload control must be a checkbox');
+  assert.match(html, /id=["']voiceSelect["']/u, 'popup must have the voice select');
+  assert.match(html, /id=["']engineStatus["']/u, 'popup must have the engine indicator');
+
+  const popup = read('popup.js');
+  assert.match(popup, /MSG\.VOICES/u, 'popup.js must ask the background for the host catalogue');
+  assert.match(popup, /preloadToggle\.checked\s*=/u, 'popup.js must render the stored preload flag');
+  assert.match(popup, /voiceSelect\.appendChild/u, 'popup.js must render one <option> per host voice');
+  assert.match(popup, /offline/u, 'each voice must state whether it is local/offline');
+});
+
+test('background.js preloads the native host at browser start (preload setting)', () => {
+  const source = read('background.js');
+
+  // "Bấm là đọc ngay": the model is loaded when the browser starts, not on click.
   assert.match(
-    block[1],
-    /\bstopReading\s*\(/u,
-    'watchdog must call stopReading() to cancel the stale request, not only hide the UI',
+    source,
+    /if\s*\(\s*settings\.preload\s*&&\s*settings\.engine\s*!==\s*'system'\s*\)\s*warmEngine\(\)/u,
+    'boot() must warm the host when preload is on and the engine is not forced to OS voice',
   );
+  assert.match(source, /chrome\.runtime\.onInstalled\.addListener\(\s*boot\s*\)/u);
+  assert.match(source, /chrome\.runtime\.onStartup\.addListener\(\s*boot\s*\)/u);
+
+  // Turning preload off must actually stop the host, not just hide the switch.
+  assert.match(source, /changes\.preload/u);
+  assert.match(source, /closeOffscreen\s*\(/u);
 });
 
-test('offscreen.js respawns the synth worker after a crash', () => {
-  const source = read('offscreen.js');
-  const spawnAt = source.indexOf('function spawnSynthWorker');
-  assert.ok(spawnAt >= 0, 'offscreen.js must define spawnSynthWorker()');
-  const spawn = source.slice(spawnAt, spawnAt + 900);
-  assert.match(spawn, /synthWorker\.terminate\s*\(/u, 'spawnSynthWorker must terminate the old worker');
-  assert.match(spawn, /new\s+Worker\s*\(/u, 'spawnSynthWorker must create a new Worker');
-
-  assert.match(source, /^spawnSynthWorker\s*\(\s*\)\s*;/mu, 'spawnSynthWorker() must run at module init');
-
-  const failAt = source.indexOf('function failEngine');
-  assert.ok(failAt >= 0, 'offscreen.js must define failEngine()');
-  const fail = source.slice(failAt, failAt + 1200);
-  assert.match(fail, /spawnSynthWorker\s*\(\s*\)/u, 'failEngine must respawn the worker');
+test('the extension keeps the bounded reconnect and OS-voice fallback (wherever the port lives)', () => {
+  // The native port may live in the service worker or the offscreen document
+  // (Chrome's offscreen documents do not expose connectNative), so the policy is
+  // asserted across both modules: the location is an implementation detail.
+  const code = `${read('background.js')}\n${read('offscreen.js')}`;
+  assert.match(code, /RECONNECT_DELAYS_MS\[\s*native\.attempts\s*\]/u, 'reconnect must use the documented schedule');
+  assert.match(code, /native\.attempts\s*>=\s*RECONNECT_DELAYS_MS\.length/u, 'reconnect must be bounded');
+  assert.match(code, /isNativeUnavailableError\s*\(/u, '"not found"/"forbidden" must disable native for the session');
+  assert.match(code, /speechSynthesis\.speak\s*\(/u, 'the OS voice is the documented fallback');
+  assert.match(code, /startSystem\s*\(/u, 'auto mode must be able to fall back mid-request');
 });
 
-test("worker 'reset' drains the queue and init is generation-guarded", () => {
-  const source = read('lib/piper/worker.js');
+test('package.json exposes the real-Edge E2E gate and it stays dependency-free', () => {
+  assert.equal(pkg.scripts?.['test:e2e'], 'node tests/e2e/edge-native.mjs', 'npm run test:e2e must drive the Edge E2E');
+  assert.ok(exists('tests', 'e2e', 'edge-native.mjs'), 'tests/e2e/edge-native.mjs must exist');
 
-  const initAt = source.indexOf("case 'init'");
-  const synthAt = source.indexOf("case 'synth'");
-  assert.ok(initAt >= 0 && synthAt > initAt, "worker.js must have 'init' and 'synth' cases");
-  const init = source.slice(initAt, synthAt);
-  assert.match(init, /\bgen\s*=\s*generation\b/u, 'init must capture the generation before enqueuing');
-  assert.match(init, /gen\s*!==\s*generation/u, 'queued init must be dropped when the generation changed');
-
-  const resetAt = source.indexOf("case 'reset'");
-  assert.ok(resetAt >= 0, "worker.js must have a 'reset' case");
-  const reset = source.slice(resetAt, resetAt + 600);
-  assert.match(reset, /queue\s*=\s*Promise\.resolve\s*\(\s*\)/u, "reset must drop queued work (queue = Promise.resolve())");
-});
-
-test('downloads are abortable and the engine passes a signal', () => {
-  const cache = read('lib/piper/cache.js');
-  assert.match(cache, /options\.signal/u, 'writeStream must accept options.signal');
-  assert.match(cache, /signal\??\.aborted/u, 'writeStream must check signal.aborted');
-  assert.match(cache, /removeEventListener[^(]*\(\s*['"]abort['"]/u, 'writeStream must remove its abort listener');
-
-  const engine = read('lib/piper/engine.js');
-  const downloadAt = engine.indexOf('async _download(');
-  assert.ok(downloadAt >= 0, 'engine must define _download()');
-  const download = engine.slice(downloadAt, downloadAt + 1400);
-  assert.match(download, /writeStream\s*\(/u, '_download must call writeStream');
-  assert.match(download, /\bsignal\b/u, '_download must pass a signal into writeStream');
-});
-
-test('popup status merge keeps the incoming error field', () => {
-  const source = read('popup.js');
-  const at = source.indexOf("message.type === 'status'");
-  assert.ok(at >= 0, "popup.js must handle the 'status' event");
-  const block = source.slice(at, at + 500);
-  assert.match(block, /\berror\s*:/u, 'status merge must include an error field');
-  assert.match(block, /message\.error/u, 'status merge must read error from the incoming event');
-});
-
-test('initNeural records statusTabId unconditionally (N5)', () => {
-  const source = read('offscreen.js');
-  const at = source.indexOf('function initNeural');
-  assert.ok(at >= 0, 'offscreen.js must define initNeural()');
-  const fn = source.slice(at, at + 1500);
-  assert.match(fn, /state\.statusTabId\s*=\s*tabId\s*;/u, 'initNeural must assign state.statusTabId = tabId');
-  assert.doesNotMatch(
-    fn,
-    /if\s*\(\s*tabId\s*!=\s*null\s*\)[^;]{0,120}?state\.statusTabId\s*=\s*tabId/u,
-    'statusTabId must be assigned even when tabId is null (not guarded by if (tabId != null))',
-  );
+  const e2e = read('tests', 'e2e', 'edge-native.mjs');
+  assert.doesNotMatch(e2e, /\b(?:from|require\()\s*['"](?:puppeteer|playwright)['"/]/u, 'the E2E must not add a browser automation dependency');
+  assert.match(e2e, /--load-extension/u, 'the E2E loads the unpacked extension');
+  assert.match(e2e, /Input\.dispatchMouseEvent/u, 'the E2E clicks with trusted CDP input events');
+  assert.match(e2e, /chrome\.runtime\.connectNative|connectNative/u, 'the E2E must diagnose the offscreen native-port risk');
 });

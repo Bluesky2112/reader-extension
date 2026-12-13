@@ -1,91 +1,334 @@
-// Offscreen document: the audio host.
+// Offscreen document: the audio half of the engine.
 //
-// MV3 service workers cannot play audio or keep a WASM model alive, so the
-// engine and the AudioContext live here. The service worker routes messages;
-// this document owns the playback queue and streams chunks to the speaker.
+// MV3 offscreen documents expose only `chrome.runtime` - in particular they do
+// NOT expose the native-messaging API (verified on Edge 159: `connectNative` is
+// `undefined` here and a function in background.js). So this document owns the
+// AudioContext, the playback queue, the `seq` inbox, the WAV decoding and the
+// OS-voice fallback, while the service worker owns the native messaging port.
+// Every host frame arrives here as a NATIVE_FRAME runtime message.
+//
+// Latency strategy ("bấm là đọc ngay"):
+//   * the host port and the model are warmed at browser start (background.js),
+//     so the first click finds a loaded model;
+//   * the host streams one WAV per sentence and playback starts on the first
+//     frame - nothing waits for the whole passage;
+//   * when the host is missing, cold or broken the operating-system voice takes
+//     over immediately (engine `auto`), and the host keeps warming behind it.
 
 import {
   DEFAULT_LANG,
   DEFAULTS,
-  INIT_TOTAL_MS,
   MSG,
-  RESET_TIMEOUT_MS,
-  SYNTH_PIPELINE_DEPTH,
   TARGET,
   clampRate,
+  engineOrDefault,
   voiceOrDefault,
 } from './lib/constants.js';
 import { SpeechPlayer } from './lib/playback.js';
 import { chunkForSpeech } from './lib/text.js';
-import { hasVoice, listStored, removeVoice } from './lib/piper/cache.js';
+import { PROTOCOL, normaliseVoices } from './lib/native.js';
 
-// The engine lives in a module worker. A fatal failure (crash, WASM OOM, a hung
-// init) leaves that Worker dead, and postMessage into a dead worker is silently
-// dropped: every retry would then wait out the whole init deadline. failEngine()
-// swaps in a fresh worker instead.
-let synthWorker = null;
-// At most one respawn per worker lifetime, otherwise a worker that cannot even
-// load its module would be respawned on every error event (a tight loop).
-// Cleared as soon as the fresh worker actually says something.
-let workerFailedSinceSpawn = false;
+// Chrome closes an idle offscreen document after ~30 s (a near-silent WebAudio
+// loop does not hold it open). That is harmless for the model: the service
+// worker keeps the native port - and therefore the host and its 600-900 MB -
+// alive, so a new document is created on the next read and finds it warm. The
+// tone below only keeps *this* document around so a follow-up read skips the
+// document creation; it is not a lifetime requirement for the host.
 
 const state = {
-  workerState: 'idle', // idle | loading | ready | error
-  voiceId: null,
-  phase: null,
-  progress: null,
-  error: null,
-  runtime: null,
   active: null,
-  // Tab that is waiting for a neural engine so its progress toasts can be routed
-  // to that page; null when the init came from the popup or a background warm-up.
-  statusTabId: null,
-  initTimer: null,
+  engine: 'system',
+};
+
+let lastSettings = { ...DEFAULTS };
+
+const native = {
+  state: 'idle', // idle | connecting | warming | ready | unavailable
+  protocol: null,
+  lastError: null,
+  unavailable: false,
+  voiceCache: null, // {voices, defaultVoice}
+  modelLoaded: false,
 };
 
 let audioContext = null;
 let player = null;
-// Callers waiting for an initialised engine, keyed by voice. A `ready`/`error`
-// for voice A must never settle a caller that is waiting for voice B.
-const initWaiters = new Map(); // voiceId -> Set<{ resolve, reject }>
-const pendingInits = new Set(); // voices with an init still in flight
-// A 63 MB model can outlast INIT_TOTAL_MS on a slow link, so steady download
-// progress re-arms the deadline. Throttled: a status burst must not churn timers.
-const INIT_REARM_THROTTLE_MS = 5_000;
-let lastInitArmAt = 0;
 let keepAlive = null;
+let aliveTimer = null;
 
-/**
- * Terminate the previous worker (if any) and bind the handlers on a fresh one.
- * Named listeners keep a respawn free of the anonymous closures that would
- * accumulate on a `Worker` we are about to terminate.
- *
- * Deliberately does NOT touch `workerFailedSinceSpawn`: only a real message from
- * the new worker clears that flag, so a worker whose module fails to load is
- * respawned once and not again.
- */
-function spawnSynthWorker() {
-  if (synthWorker) {
-    synthWorker.removeEventListener('message', onWorkerMessage);
-    synthWorker.removeEventListener('error', onWorkerError);
-    synthWorker.removeEventListener('messageerror', onWorkerMessageError);
-    try {
-      synthWorker.terminate();
-    } catch {
-      // already gone
-    }
-  }
-  synthWorker = new Worker(new URL('./lib/piper/worker.js', import.meta.url), { type: 'module' });
-  synthWorker.addEventListener('message', onWorkerMessage);
-  synthWorker.addEventListener('error', onWorkerError);
-  synthWorker.addEventListener('messageerror', onWorkerMessageError);
+// ---------------------------------------------------------------------------
+// Messaging helpers
+// ---------------------------------------------------------------------------
+
+function emit(type, detail = {}) {
+  chrome.runtime
+    .sendMessage({ target: TARGET.BACKGROUND, type: MSG.EVENT, event: { type, ...detail } })
+    .catch(() => {});
 }
 
-spawnSynthWorker();
+// MV3 offscreen documents get only `chrome.runtime` (no `chrome.storage`), so
+// the service worker - the settings owner - attaches a `settings` snapshot to
+// every message that needs one.
+function settingsFrom(message) {
+  return { ...DEFAULTS, ...(message?.settings || {}) };
+}
 
-// Chrome may close an idle offscreen document. While a model downloads or the
-// session is being created there is nothing audible yet, so a barely audible
-// loop keeps the document alive until the engine is ready.
+const newId = () => (globalThis.crypto?.randomUUID?.() || `r${Date.now()}${Math.random()}`);
+
+// ---------------------------------------------------------------------------
+// Background relay (the native port lives in the service worker)
+// ---------------------------------------------------------------------------
+
+function sendToBackground(payload) {
+  return chrome.runtime.sendMessage({ target: TARGET.BACKGROUND, ...payload });
+}
+
+/**
+ * Resolve `fallback` when `promise` does not settle in time (or rejects). The
+ * background may be waking up, and a read must never hang on a message.
+ */
+const withTimeout = (promise, timeoutMs, fallback) =>
+  Promise.race([
+    promise.catch((error) => ({ ok: false, error: String(error?.message || error) })),
+    new Promise((resolve) => setTimeout(() => resolve(fallback), timeoutMs)),
+  ]);
+
+/** Copy the host-state fields the background reports into our mirror. */
+function applyNativeStatus(result) {
+  if (!result || typeof result !== 'object') return;
+
+  if (result.ok === false) {
+    native.unavailable = true;
+    native.state = 'unavailable';
+    if (typeof result.error === 'string' && result.error) native.lastError = result.error;
+    return;
+  }
+
+  if (typeof result.available === 'boolean') native.unavailable = !result.available;
+  if (typeof result.state === 'string' && result.state) native.state = result.state;
+  if (typeof result.modelLoaded === 'boolean') native.modelLoaded = result.modelLoaded;
+  if (typeof result.protocol === 'number') native.protocol = result.protocol;
+  if (typeof result.lastError === 'string' && result.lastError) native.lastError = result.lastError;
+}
+
+/**
+ * Ask the service worker for the native port. Returns `true` when the host side
+ * is usable; on `false` `native.lastError` explains why.
+ */
+async function ensureHost() {
+  const result = await withTimeout(sendToBackground({ type: MSG.NATIVE_CONNECT }), 5_000, null);
+
+  if (!result) {
+    native.unavailable = true;
+    native.state = 'unavailable';
+    native.lastError = 'Service worker không phản hồi.';
+    return false;
+  }
+
+  applyNativeStatus(result);
+  if (result.ok === false) {
+    native.unavailable = true;
+    native.state = 'unavailable';
+    native.lastError = result.error || native.lastError || 'native-unavailable';
+    return false;
+  }
+  return true;
+}
+
+function onHostMessage(message) {
+  if (!message || typeof message !== 'object') return;
+
+  if (message.type === 'pong') {
+    if (message.protocol !== PROTOCOL) {
+      native.lastError = `Host giao thức ${message.protocol}, extension cần ${PROTOCOL}`;
+      emit('engine', {
+        engine: 'system',
+        reason: 'native-error',
+        message: 'Bộ đọc VieNeu cũ hơn extension - chạy lại install.ps1.',
+      });
+      native.unavailable = true;
+      native.state = 'unavailable';
+      return;
+    }
+    native.protocol = message.protocol;
+    if (native.state === 'connecting' || native.state === 'idle') {
+      native.state = native.modelLoaded ? 'ready' : 'warming';
+    }
+    return;
+  }
+
+  if (Array.isArray(message.voices)) {
+    native.voiceCache = normaliseVoices(message);
+    emit('voices', { defaultVoice: native.voiceCache.defaultVoice, count: native.voiceCache.voices.length });
+    return;
+  }
+
+  if (message.ok === false) {
+    onHostError(message);
+    return;
+  }
+
+  if (typeof message.model_loaded === 'boolean') {
+    native.modelLoaded = message.model_loaded;
+    if (native.modelLoaded) native.state = 'ready';
+    else if (message.model_loading) native.state = 'warming';
+  }
+
+  if ('audio_b64' in message) onHostAudio(message);
+  if (message.done === true) onHostDone(message);
+}
+
+/** Reason string for content.js/popup toasts: identifies why the OS voice took over. */
+function fallbackReasonFor(code) {
+  if (code === 'NATIVE_UNAVAILABLE') return 'native-unavailable';
+  if (code === 'HOST_CRASHED') return 'host-crash';
+  return 'native-error';
+}
+
+function onHostError(message) {
+  const active = state.active;
+  const requestId = message.request_id;
+  const code = message.error?.code || 'SYNTH_FAILED';
+  const text = message.error?.message || 'Bộ đọc VieNeu gặp lỗi.';
+
+  if (code === 'CANCELLED') return; // we asked for it
+  if (typeof message.model_loaded === 'boolean') {
+    native.modelLoaded = message.model_loaded;
+  }
+  if (code === 'NATIVE_UNAVAILABLE') {
+    native.unavailable = true;
+    native.state = 'unavailable';
+    native.lastError = text;
+  }
+
+  if (!active || active.engine !== 'native' || active.id !== requestId) {
+    // Not a read we are still streaming: surface it as a host-level event so the
+    // popup can explain (model missing, voices missing, licence, protocol...).
+    if (
+      code === 'MODEL_MISSING' ||
+      code === 'VOICES_MISSING' ||
+      code === 'LICENSE_REFUSED' ||
+      code === 'NATIVE_UNAVAILABLE'
+    ) {
+      emit('engine', { engine: 'system', reason: fallbackReasonFor(code), message: text, code });
+      return;
+    }
+    emit('host', { state: native.state, message: text, code });
+    return;
+  }
+
+  const played = active.played > 0;
+  const reason = fallbackReasonFor(code);
+  cancelActive({ silent: true });
+  if (active.mode === 'auto' && !played) {
+    // Nothing was heard yet: the OS voice can still read this passage instantly.
+    startSystem(active, reason);
+    return;
+  }
+  emit('engine', { engine: 'system', reason, message: text, code, tabId: active.tabId });
+  emit('error', { message: text, code, tabId: active.tabId });
+}
+
+// ---------------------------------------------------------------------------
+// Host audio pipeline (one in-flight speak at a time)
+// ---------------------------------------------------------------------------
+
+function onHostAudio(message) {
+  const active = state.active;
+  if (!active || active.engine !== 'native' || active.id !== message.request_id) return; // stale
+  if (active.cancelled) return;
+
+  active.frames += 1;
+  active.inbox.set(message.seq, message);
+  drainFrames(active);
+}
+
+function drainFrames(active) {
+  while (active.inbox.has(active.nextSeq)) {
+    const message = active.inbox.get(active.nextSeq);
+    active.inbox.delete(active.nextSeq);
+    active.nextSeq += 1;
+    active.pendingDecodes += 1;
+    // Decoding is serialised: decodeAudioData is async and out-of-order pushes
+    // would scramble the sentence order.
+    active.decodeChain = active.decodeChain
+      .then(() => decodeAndPush(active, message))
+      .catch((error) => failActive(active, error))
+      .finally(() => {
+        active.pendingDecodes = Math.max(0, active.pendingDecodes - 1);
+        maybeFinish(active);
+      });
+  }
+}
+
+async function decodeAndPush(active, message) {
+  if (state.active !== active || active.cancelled) return;
+
+  const binary = atob(message.audio_b64 || '');
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+
+  const context = getAudioContext();
+  const buffer = await context.decodeAudioData(bytes.buffer);
+  if (state.active !== active || active.cancelled) return;
+
+  if (!player) return;
+  player.push(buffer.getChannelData(0), buffer.sampleRate, active.rate);
+  active.played += 1;
+  emit('alive', { tabId: active.tabId });
+  maybeFinish(active);
+}
+
+function onHostDone(message) {
+  const active = state.active;
+  if (!active || active.engine !== 'native' || active.id !== message.request_id) return;
+  active.synthDone = true;
+  maybeFinish(active);
+}
+
+function maybeFinish(active) {
+  if (state.active !== active || active.cancelled) return;
+  if (!active.synthDone) return;
+  if (active.pendingDecodes > 0) return;
+  if (player && player.pending > 0) return;
+  if (active.inbox.size > 0) return;
+
+  // cancelActive() re-arms the keep-alive tone when preload is on, so this
+  // document survives for the next read. The host itself is kept warm by the
+  // service worker's native port, not by the tone.
+  cancelActive({ silent: true });
+  emit('ended', { engine: 'native', id: active.id, tabId: active.tabId });
+}
+
+function failActive(active, error) {
+  if (state.active !== active) return;
+  cancelActive({ silent: true });
+  emit('error', { message: String(error?.message || error), tabId: active.tabId });
+}
+
+// ---------------------------------------------------------------------------
+// AudioContext / liveness
+// ---------------------------------------------------------------------------
+
+const ALIVE_INTERVAL_MS = 5_000;
+
+function startAlive(tabId) {
+  stopAlive();
+  aliveTimer = setInterval(() => emit('alive', { tabId: tabId ?? null }), ALIVE_INTERVAL_MS);
+}
+
+function stopAlive() {
+  if (aliveTimer) {
+    clearInterval(aliveTimer);
+    aliveTimer = null;
+  }
+}
+
+function getAudioContext() {
+  if (!audioContext) audioContext = new AudioContext();
+  return audioContext;
+}
+
 function startKeepAlive() {
   if (keepAlive) return;
   try {
@@ -114,397 +357,41 @@ function stopKeepAlive() {
   } catch {
     // already stopped
   }
-  try {
-    source.disconnect();
-  } catch {
-    // already disconnected
-  }
-  try {
-    gain.disconnect();
-  } catch {
-    // already disconnected
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Messaging helpers
-// ---------------------------------------------------------------------------
-
-function emit(type, detail = {}) {
-  chrome.runtime
-    .sendMessage({ target: TARGET.BACKGROUND, type: MSG.EVENT, event: { type, ...detail } })
-    .catch(() => {});
-}
-
-// MV3 offscreen documents get only `chrome.runtime` (no `chrome.storage`), so
-// the service worker - the settings owner - attaches a `settings` snapshot to
-// every message that needs one.
-function settingsFrom(message) {
-  return { ...DEFAULTS, ...(message?.settings || {}) };
-}
-
-/** A dead worker or a hung init must fail loudly instead of waiting forever. */
-function failEngine(message) {
-  const tabId = state.statusTabId;
-  // A Speak is parked on initNeural: its rejection is reported by the SPEAK
-  // caller (or triggers the OS-voice fallback). Emitting `error` here too would
-  // hide the stop button and toast over a perfectly healthy fallback.
-  const hadPendingSpeak = pendingInits.size > 0 && state.statusTabId != null;
-  state.workerState = 'error';
-  state.phase = null;
-  state.progress = null;
-  state.error = message;
-  settleAllPending(new Error(message));
-  stopKeepAlive();
-  state.statusTabId = null;
-  // Nothing queued on a dead worker can ever finish: drop the audio too.
-  if (state.active) stopPlayback({ silent: true });
-  // The worker that just failed is dead: postMessage into it would be dropped,
-  // so the next Speak/init must talk to a fresh one. (Throttled per lifetime so
-  // a worker whose module cannot load is not respawned in a loop.)
-  if (!workerFailedSinceSpawn) {
-    workerFailedSinceSpawn = true;
-    spawnSynthWorker();
-  }
-  if (!hadPendingSpeak) emit('error', { message, tabId: tabId ?? null, voiceId: state.voiceId });
-  emit('status', {
-    state: 'error',
-    voiceId: state.voiceId,
-    phase: null,
-    progress: null,
-    tabId: tabId ?? null,
-    error: message,
-  });
-}
-
-function settleVoice(voiceId, error) {
-  if (!voiceId) return;
-  const waiters = initWaiters.get(voiceId);
-  initWaiters.delete(voiceId);
-  pendingInits.delete(voiceId);
-  // Only stop pretending to play when nothing at all is still loading.
-  if (pendingInits.size === 0) {
-    clearInitDeadline();
-    stopKeepAlive();
-    state.statusTabId = null;
-  }
-  if (!waiters) return;
-  for (const waiter of waiters) {
-    if (error) waiter.reject(error);
-    else waiter.resolve();
-  }
-}
-
-/** Reject every init still in flight (the model was removed underneath it). */
-function settleAllPending(error) {
-  for (const voiceId of [...pendingInits]) settleVoice(voiceId, error);
-}
-
-// A whole init (config + 63 MB download + session + warm-up) must not hang the
-// callers forever when the worker stalls.
-function clearInitDeadline() {
-  if (state.initTimer) {
-    clearTimeout(state.initTimer);
-    state.initTimer = null;
-  }
-}
-
-function armInitDeadline(voiceId) {
-  clearInitDeadline();
-  // A fresh deadline also resets the re-arm throttle for this init.
-  lastInitArmAt = Date.now();
-  state.initTimer = setTimeout(() => {
-    state.initTimer = null;
-    const message = 'Nạp giọng neural quá lâu, đã huỷ. Kiểm tra kết nối rồi thử lại.';
-    // Tear the worker down first: its init is what is stuck.
+  for (const node of [source, gain]) {
     try {
-      synthWorker.postMessage({ type: 'reset' });
+      node.disconnect();
     } catch {
-      // ignore
+      // already disconnected
     }
-    if (state.voiceId === voiceId) {
-      state.workerState = 'error';
-      state.voiceId = voiceId;
-      state.phase = null;
-      state.progress = null;
-    }
-    failEngine(message);
-  }, INIT_TOTAL_MS);
-}
-
-async function buildStatus() {
-  return {
-    ok: true,
-    state: state.workerState,
-    voiceId: state.voiceId,
-    phase: state.phase,
-    progress: state.progress,
-    error: state.error,
-    runtime: state.runtime,
-    active: state.active ? { id: state.active.id, engine: state.active.engine } : null,
-    stored: await listStored(),
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Neural engine lifecycle
-// ---------------------------------------------------------------------------
-
-function initNeural(voiceId, download, tabId = null) {
-  if (state.workerState === 'ready' && state.voiceId === voiceId) return Promise.resolve();
-
-  const promise = new Promise((resolve, reject) => {
-    let waiters = initWaiters.get(voiceId);
-    if (!waiters) {
-      waiters = new Set();
-      initWaiters.set(voiceId, waiters);
-    }
-    waiters.add({ resolve, reject });
-    pendingInits.add(voiceId);
-    // Nothing audible exists yet, so keep the document alive from here.
-    startKeepAlive();
-    // Join the init already running for this voice: it owns the message stream
-    // (and its toast target), so a warm click must not steal it.
-    if (state.workerState === 'loading' && state.voiceId === voiceId) return;
-    // Every init that actually starts owns the toast target, `null` included:
-    // a warm/download from the popup or the background must not inherit the tab
-    // of an earlier Speak, or its progress lands in the wrong page.
-    state.statusTabId = tabId;
-    state.workerState = 'loading';
-    state.voiceId = voiceId;
-    state.phase = 'starting';
-    state.progress = null;
-    state.error = null;
-    synthWorker.postMessage({ type: 'init', voiceId, download });
-    armInitDeadline(voiceId);
-    emit('status', { state: state.workerState, voiceId, phase: state.phase, tabId: state.statusTabId });
-  });
-
-  return promise;
-}
-
-function onWorkerMessage(event) {
-  // Anything the worker says proves it is alive, so a later fatal error may
-  // respawn it again.
-  workerFailedSinceSpawn = false;
-  const message = event.data || {};
-  switch (message.type) {
-    case 'status': {
-      const voiceId = message.voiceId || state.voiceId;
-      state.workerState = message.state === 'error' ? 'error' : 'loading';
-      state.voiceId = voiceId;
-      state.phase = message.phase || null;
-      state.progress = message.progress || null;
-      state.error = message.message || null;
-      state.runtime = message.runtime || state.runtime;
-      // Steady download progress pushes the total deadline forward; the worker's
-      // 60 s no-bytes stall timeout stays the primary guard against a dead link.
-      if (message.phase === 'download' && pendingInits.has(voiceId)) {
-        if (Date.now() - lastInitArmAt >= INIT_REARM_THROTTLE_MS) armInitDeadline(voiceId);
-      }
-      emit('status', {
-        state: state.workerState,
-        voiceId,
-        phase: state.phase,
-        progress: state.progress,
-        tabId: state.statusTabId,
-      });
-      if (message.state === 'error') {
-        settleVoice(voiceId, new Error(message.message || 'Không nạp được giọng neural'));
-      }
-      break;
-    }
-    case 'ready': {
-      const voiceId = message.voiceId || state.voiceId;
-      state.workerState = 'ready';
-      state.voiceId = voiceId;
-      state.phase = null;
-      state.progress = null;
-      state.error = null;
-      state.runtime = message.runtime || state.runtime;
-      settleVoice(voiceId, null);
-      emit('ready', { voiceId, runtime: state.runtime });
-      break;
-    }
-    case 'audio':
-      onAudio(message);
-      break;
-    case 'error':
-      onSynthError(message);
-      break;
-    case 'cancelled':
-      break;
-    default:
-      break;
   }
 }
 
-// A worker crash (WASM OOM, a syntax error after an update) must surface as an
-// error rather than leaving the speak request pending forever. Both handlers are
-// bound by spawnSynthWorker(), so a respawned worker reports the same way.
-function onWorkerError(event) {
-  failEngine(String(event?.error?.message || event?.message || 'Worker tổng hợp gặp lỗi'));
+/**
+ * `true` when the service worker reports a usable native port: `idle` means the
+ * port was never asked for, `unavailable` means this browser has no host at all.
+ */
+function hostReachable() {
+  return native.state !== 'idle' && native.state !== 'unavailable';
 }
 
-function onWorkerMessageError() {
-  failEngine('Worker tổng hợp trả về dữ liệu không đọc được');
-}
-
-// ---------------------------------------------------------------------------
-// Neural playback pipeline
-// ---------------------------------------------------------------------------
-
-// Audio can run for minutes without a single event, so the page cannot tell
-// "still reading" from "engine died". One tiny pulse every few seconds is the
-// liveness signal its watchdog needs.
-const ALIVE_INTERVAL_MS = 5_000;
-let aliveTimer = null;
-
-function startAlive(tabId) {
-  stopAlive();
-  aliveTimer = setInterval(() => emit('alive', { tabId: tabId ?? null }), ALIVE_INTERVAL_MS);
-}
-
-function stopAlive() {
-  if (aliveTimer) {
-    clearInterval(aliveTimer);
-    aliveTimer = null;
-  }
-}
-
-function getAudioContext() {
-  if (!audioContext) audioContext = new AudioContext();
-  return audioContext;
-}
-
-function startNeural({ id, chunks, rate, voiceId, tabId }) {
-  const context = getAudioContext();
-  context.resume?.().catch(() => {});
-
-  const active = {
-    id,
-    engine: 'neural',
-    tabId,
-    voiceId,
-    chunks,
-    rate,
-    next: 0,
-    inFlight: 0,
-    received: 0,
-    completed: 0, // received + failed: a failed chunk must not stall the session
-    synthDone: false,
-    cancelled: false,
-  };
-  state.active = active;
-
-  player = new SpeechPlayer({
-    createBuffer: (pcm, sampleRate) => {
-      const buffer = context.createBuffer(1, pcm.length, sampleRate);
-      buffer.copyToChannel(pcm, 0);
-      return buffer;
-    },
-    createSource: (buffer) => {
-      const source = context.createBufferSource();
-      source.buffer = buffer;
-      source.connect(context.destination);
-      return source;
-    },
-    now: () => context.currentTime,
-    onDrained: () => maybeFinish(active),
-  });
-
-  startAlive(tabId);
-  pump(active);
-}
-
-function pump(active) {
-  const depth = SYNTH_PIPELINE_DEPTH;
-  while (!active.cancelled && active.inFlight < depth && active.next < active.chunks.length) {
-    const index = active.next;
-    active.next += 1;
-    active.inFlight += 1;
-    synthWorker.postMessage({
-      type: 'synth',
-      id: `${active.id}:${index}`,
-      utteranceId: active.id,
-      text: active.chunks[index],
-      speed: active.rate,
-    });
-  }
-  if (active.next >= active.chunks.length && active.inFlight === 0) {
-    active.synthDone = true;
-    maybeFinish(active);
-  }
-}
-
-function onAudio(message) {
-  const active = state.active;
-  if (!active || active.cancelled || active.id !== message.utteranceId) return;
-
-  active.inFlight = Math.max(0, active.inFlight - 1);
-  active.received += 1;
-  active.completed += 1;
-
-  try {
-    player?.push(message.pcm, message.sampleRate);
-  } catch (error) {
-    failActive(active, error);
+/**
+ * Decide the silent tone from the preload setting and the host, instead of
+ * stopping it on every cancel. The tone only keeps this document alive (a
+ * follow-up read then skips document creation); the host and the loaded model
+ * stay warm through the service worker's native port either way. With `preload`
+ * off, or no usable host, the tone is dropped so no audio node outlives its
+ * purpose.
+ */
+function refreshKeepAlive() {
+  if (lastSettings.preload === false || native.unavailable || !hostReachable()) {
+    stopKeepAlive();
     return;
   }
-
-  pump(active);
-  maybeFinish(active);
-}
-
-function onSynthError(message) {
-  const active = state.active;
-  if (!active || active.cancelled || active.id !== message.utteranceId) return;
-
-  active.inFlight = Math.max(0, active.inFlight - 1);
-  active.completed += 1;
-  active.errors = active.errors || [];
-  active.errors.push(message.message);
-  console.warn('[tts] chunk failed', message.message);
-
-  pump(active);
-
-  if (active.received === 0) {
-    failActive(active, new Error(message.message || 'Không tạo được âm thanh'));
-    return;
-  }
-  // One chunk lost is not fatal: keep reading and tell the page.
-  emit('warning', {
-    message: 'Một đoạn không tổng hợp được, đã bỏ qua và đọc tiếp.',
-    tabId: active.tabId,
-  });
-  maybeFinish(active);
-}
-
-function maybeFinish(active) {
-  if (!active || state.active !== active || active.cancelled) return;
-  if (!active.synthDone) return;
-  if (active.completed < active.chunks.length) return;
-  if (player && player.pending > 0) return;
-
-  state.active = null;
-  player = null;
-  stopAlive();
-  emit('ended', { engine: 'neural', id: active.id, tabId: active.tabId });
-}
-
-function failActive(active, error) {
-  if (state.active !== active) return;
-  state.active = null;
-  stopAlive();
-  if (player) {
-    player.stop();
-    player = null;
-  }
-  emit('error', { message: String(error?.message || error), tabId: active.tabId });
+  startKeepAlive();
 }
 
 // ---------------------------------------------------------------------------
-// Operating-system voice (instant fallback)
+// System voice (instant fallback)
 // ---------------------------------------------------------------------------
 
 let systemVoices = [];
@@ -533,16 +420,45 @@ function pickSystemVoice(voiceName) {
   return systemVoices.find((voice) => String(voice.lang || '').toLowerCase().startsWith('vi')) || null;
 }
 
-function startSystem({ id, chunks, rate, tabId, voiceName }) {
-  const active = { id, engine: 'system', tabId, cancelled: false, index: 0 };
-  state.active = active;
-  const voice = pickSystemVoice(voiceName);
+/**
+ * Read `active.text` with the operating-system voice. `reason` is echoed to the
+ * page so content.js can explain why the neural voice was not used.
+ */
+function startSystem(previous, reason) {
+  const { id, text, rate, tabId, voiceName, mode } = previous;
+  cancelActive({ silent: true });
 
+  const chunks = chunkForSpeech(text);
+  if (!chunks.length) {
+    emit('error', { message: 'Không có văn bản để đọc', tabId });
+    return;
+  }
+
+  const active = {
+    id,
+    engine: 'system',
+    tabId,
+    cancelled: false,
+    index: 0,
+    text,
+    rate,
+    mode,
+    played: 0,
+    inbox: new Map(),
+    nextSeq: 0,
+    frames: 0,
+    decodeChain: Promise.resolve(),
+    synthDone: true,
+    pendingDecodes: 0,
+  };
+  state.active = active;
+  state.engine = 'system';
+
+  const voice = pickSystemVoice(voiceName);
   const speakNext = () => {
     if (state.active !== active || active.cancelled) return;
     if (active.index >= chunks.length) {
-      state.active = null;
-      stopAlive();
+      cancelActive({ silent: true });
       emit('ended', { engine: 'system', id, tabId });
       return;
     }
@@ -560,8 +476,7 @@ function startSystem({ id, chunks, rate, tabId, voiceName }) {
     utterance.onerror = (event) => {
       if (event.error === 'interrupted' || event.error === 'canceled') return;
       if (state.active !== active) return;
-      state.active = null;
-      stopAlive();
+      cancelActive({ silent: true });
       emit('error', { message: `Giọng hệ thống lỗi: ${event.error || 'không rõ'}`, tabId });
     };
     speechSynthesis.speak(utterance);
@@ -573,18 +488,24 @@ function startSystem({ id, chunks, rate, tabId, voiceName }) {
     // ignore
   }
   startAlive(tabId);
+  emit('engine', { engine: 'system', reason: reason || 'forced', tabId });
+  emit('alive', { tabId });
   speakNext();
 }
 
 // ---------------------------------------------------------------------------
-// Request handlers
+// Stop / cancel
 // ---------------------------------------------------------------------------
 
-function stopPlayback({ silent = false } = {}) {
+/** Cancel whatever is playing (native or system) and drop late host frames. */
+function cancelActive({ silent = false } = {}) {
   const active = state.active;
   if (active) {
     active.cancelled = true;
-    if (active.engine === 'neural') synthWorker.postMessage({ type: 'stop', utteranceId: active.id });
+    if (active.engine === 'native') {
+      // The port lives in the service worker: ask it to stop the host job.
+      sendToBackground({ type: MSG.NATIVE_STOP, request_id: active.id }).catch(() => {});
+    }
   }
   state.active = null;
   stopAlive();
@@ -598,177 +519,241 @@ function stopPlayback({ silent = false } = {}) {
   } catch {
     // ignore
   }
+  // Not `stopKeepAlive()`: a normal end must leave the model warm when preload
+  // is on (see refreshKeepAlive), and only drop the tone when it should not.
+  refreshKeepAlive();
 
   if (!silent) emit('stopped', { tabId: active?.tabId ?? null });
 }
 
 // Monotonic request token. Every new Speak bumps it; Stop bumps it too, so a
-// request that is still awaiting the model or an AudioContext resume can tell
+// request that is still awaiting the host or an AudioContext resume can tell
 // that it has been overtaken and must not start playing afterwards.
 let speakGeneration = 0;
-
 const isStale = (generation) => generation !== speakGeneration;
 
+// ---------------------------------------------------------------------------
+// Speak
+// ---------------------------------------------------------------------------
+
+function newPlayer(active) {
+  const context = getAudioContext();
+  return new SpeechPlayer({
+    createBuffer: (pcm, sampleRate) => {
+      const buffer = context.createBuffer(1, pcm.length, sampleRate);
+      buffer.copyToChannel(pcm, 0);
+      return buffer;
+    },
+    createSource: (buffer) => {
+      const source = context.createBufferSource();
+      source.buffer = buffer;
+      source.connect(context.destination);
+      return source;
+    },
+    now: () => context.currentTime,
+    onDrained: () => maybeFinish(active),
+  });
+}
+
 async function handleSpeak(message) {
-  // Newest click wins: a slower warm-up from an older click must not start
-  // playing after the user has already asked for something else.
   const generation = (speakGeneration += 1);
-
   const settings = settingsFrom(message);
-  if (isStale(generation)) return { ok: true, stale: true };
-
-  const chunks = chunkForSpeech(message.text);
-  if (!chunks.length) return { ok: false, error: 'Không có văn bản để đọc' };
-
-  stopPlayback({ silent: true });
-
+  // Every SPEAK carries the current settings snapshot (the worker attaches it),
+  // so take it here: the keep-alive decision later must follow today's `preload`.
+  lastSettings = settings;
+  const mode = engineOrDefault(settings.engine);
   const rate = clampRate(settings.rate);
   const voiceId = voiceOrDefault(settings.voiceId);
-  const mode = ['auto', 'neural', 'system'].includes(settings.engine) ? settings.engine : DEFAULTS.engine;
   const tabId = message.tabId ?? null;
-  const id = crypto.randomUUID();
-  const neuralWarm = state.workerState === 'ready' && state.voiceId === voiceId;
+  const text = String(message.text ?? '').trim();
 
-  if (mode === 'system' || (mode === 'auto' && !neuralWarm)) {
-    if (isStale(generation)) return { ok: true, stale: true };
-    startSystem({ id, chunks, rate, tabId, voiceName: settings.systemVoiceName });
+  if (!text) return { ok: false, error: 'Không có văn bản để đọc' };
 
-    if (mode === 'auto') {
-      // Warm the neural voice for the next click, but never download silently.
-      hasVoice(voiceId)
-        .then((stored) => {
-          // An older click's warm-up must not emit a stale engine event or
-          // replace the init a newer request has already started.
-          if (isStale(generation)) return;
-          emit('engine', { engine: 'system', reason: stored ? 'warming' : 'not-downloaded', voiceId, tabId });
-          // No tabId: this warm-up runs behind the OS voice and must not toast.
-          if (stored) initNeural(voiceId, false).catch(() => {});
-        })
-        .catch(() => {});
-    } else {
-      emit('engine', { engine: 'system', reason: 'forced', voiceId, tabId });
-    }
+  cancelActive({ silent: true });
+
+  const base = {
+    id: newId(),
+    tabId,
+    text,
+    voiceName: settings.systemVoiceName,
+    rate,
+    voiceId,
+    mode,
+    engine: 'system',
+    cancelled: false,
+    played: 0,
+    inbox: new Map(),
+    nextSeq: 0,
+    frames: 0,
+    decodeChain: Promise.resolve(),
+    synthDone: false,
+    pendingDecodes: 0,
+  };
+
+  if (mode === 'system') {
+    startSystem(base, 'forced');
     return { ok: true, engine: 'system' };
   }
 
-  try {
-    await initNeural(voiceId, mode === 'neural', tabId);
-  } catch (error) {
-    if (isStale(generation)) return { ok: true, stale: true };
-    if (mode === 'neural') {
-      return { ok: false, error: `Không nạp được giọng neural: ${error.message}`, voiceId };
+  // The port lives in the service worker; ask it before committing to native.
+  if (!(await ensureHost())) {
+    const reason = native.unavailable ? 'native-unavailable' : 'native-error';
+    if (mode === 'native') {
+      return {
+        ok: false,
+        error:
+          'Chưa kết nối được bộ đọc VieNeu. Chạy install.ps1 (hoặc kiểm tra host.log) rồi thử lại.',
+      };
     }
-    startSystem({ id, chunks, rate, tabId, voiceName: settings.systemVoiceName });
-    emit('engine', { engine: 'system', reason: 'neural-error', message: error.message, voiceId, tabId });
+    startSystem(base, reason);
     return { ok: true, engine: 'system' };
   }
 
-  if (isStale(generation)) return { ok: true, stale: true };
-  // A concurrent voice change can settle another voice's waiters; only start
-  // once the engine really holds the requested voice.
-  if (state.workerState !== 'ready' || state.voiceId !== voiceId) {
-    try {
-      await initNeural(voiceId, mode === 'neural', tabId);
-    } catch (error) {
-      if (isStale(generation)) return { ok: true, stale: true };
-      if (mode === 'neural') {
-        return { ok: false, error: `Không nạp được giọng neural: ${error.message}`, voiceId };
-      }
-      startSystem({ id, chunks, rate, tabId, voiceName: settings.systemVoiceName });
-      emit('engine', { engine: 'system', reason: 'neural-error', voiceId, tabId });
-      return { ok: true, engine: 'system' };
-    }
-    if (isStale(generation)) return { ok: true, stale: true };
-    if (state.workerState !== 'ready' || state.voiceId !== voiceId) {
-      startSystem({ id, chunks, rate, tabId, voiceName: settings.systemVoiceName });
-      emit('engine', { engine: 'system', reason: 'neural-error', voiceId, tabId });
-      return { ok: true, engine: 'system' };
-    }
-  }
-
-  // Offscreen documents have no user activation of their own, so make sure the
-  // AudioContext can actually start before promising neural playback.
+  // Offscreen documents have no user activation of their own: make sure the
+  // AudioContext really runs before promising native playback.
   const context = getAudioContext();
   try {
     await Promise.race([context.resume(), new Promise((resolve) => setTimeout(resolve, 250))]);
   } catch {
-    // reported below
+    // handled below
   }
-
   if (isStale(generation)) return { ok: true, stale: true };
 
   if (context.state !== 'running') {
-    startSystem({ id, chunks, rate, tabId, voiceName: settings.systemVoiceName });
-    emit('engine', { engine: 'system', reason: 'audio-blocked', voiceId, tabId });
+    if (mode === 'native') {
+      return { ok: false, error: 'Trình duyệt chưa cho phát âm thanh - hãy bấm Đọc lại.' };
+    }
+    startSystem(base, 'audio-blocked');
     return { ok: true, engine: 'system' };
   }
 
-  startNeural({ id, chunks, rate, voiceId, tabId });
-  emit('engine', { engine: 'neural', voiceId, tabId });
-  return { ok: true, engine: 'neural' };
+  const active = { ...base, engine: 'native', generation };
+  state.active = active;
+  state.engine = 'native';
+  player = newPlayer(active);
+  startKeepAlive();
+  startAlive(tabId);
+
+  // The worker posts this frame to the host port; the audio frames come back as
+  // NATIVE_FRAME messages handled by onHostMessage().
+  const sent = await withTimeout(
+    sendToBackground({
+      type: MSG.NATIVE_SPEAK,
+      request_id: active.id,
+      text,
+      voice_id: voiceId,
+      speed: rate,
+    }),
+    10_000,
+    null,
+  );
+
+  if (!sent || sent.ok === false) {
+    if (mode === 'native') {
+      cancelActive({ silent: true });
+      return { ok: false, error: sent?.error || 'Không gửi được yêu cầu tới bộ đọc VieNeu.' };
+    }
+    startSystem(base, 'native-error');
+    return { ok: true, engine: 'system' };
+  }
+
+  emit('engine', { engine: 'native', voiceId, tabId });
+  return { ok: true, engine: 'native', voiceId };
+}
+
+// ---------------------------------------------------------------------------
+// Voices / warm / status
+// ---------------------------------------------------------------------------
+
+async function requestVoices(settings, timeoutMs = 5_000) {
+  if (native.voiceCache) return { ok: true, ...native.voiceCache };
+
+  const failed = (error) => ({
+    ok: false,
+    voices: [],
+    defaultVoice: voiceOrDefault(settings.voiceId),
+    error: error || native.lastError || 'Host chưa cài',
+  });
+
+  const result = await withTimeout(
+    sendToBackground({ type: MSG.NATIVE_VOICES }),
+    timeoutMs,
+    null,
+  );
+
+  if (!result) return failed('Host không trả lời');
+  if (result.ok === false) {
+    applyNativeStatus(result);
+    return failed(result.error);
+  }
+
+  // The worker normalises the host payload; `defaultVoice` is camelCase here.
+  const normalised = normaliseVoices(result);
+  native.voiceCache = {
+    voices: normalised.voices,
+    defaultVoice: result.defaultVoice || normalised.defaultVoice,
+  };
+  return { ok: true, ...native.voiceCache };
 }
 
 async function handleWarm(message) {
   const settings = settingsFrom(message);
-  if (settings.engine === 'system') return { ok: true, skipped: 'system' };
+  const mode = engineOrDefault(settings.engine);
+  lastSettings = settings;
 
-  const voiceId = voiceOrDefault(settings.voiceId);
-  if (!(await hasVoice(voiceId))) return { ok: true, skipped: 'not-downloaded' };
-
-  initNeural(voiceId, false).catch(() => {});
-  return { ok: true, warming: true, voiceId };
-}
-
-async function handleModelDownload(message) {
-  const voiceId = voiceOrDefault(message.voiceId || settingsFrom(message).voiceId);
-  await initNeural(voiceId, true);
-  return { ok: true, voiceId, stored: await listStored() };
-}
-
-/**
- * Ask the worker to reset and wait for its ack (bounded): the abort of an
- * in-flight OPFS write settles before we delete the files back.
- */
-function resetWorker(timeoutMs = RESET_TIMEOUT_MS) {
-  // Pin the worker: failEngine() may swap in a fresh one while we wait, and the
-  // temporary listener must stay on the instance we actually posted to.
-  const worker = synthWorker;
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      worker.removeEventListener('message', onMessage);
-      resolve();
-    };
-    const onMessage = (event) => {
-      if (event.data?.type === 'reset-done') finish();
-    };
-    const timer = setTimeout(finish, timeoutMs);
-    worker.addEventListener('message', onMessage);
-    worker.postMessage({ type: 'reset' });
-  });
-}
-
-async function handleModelRemove(message) {
-  const voiceId = voiceOrDefault(message.voiceId || settingsFrom(message).voiceId);
-  if (state.active) stopPlayback({ silent: true });
-  // A dead worker must not block the removal: resetWorker() times out.
-  await resetWorker();
-  // Nothing can finish an init whose model just disappeared: release the
-  // callers instead of leaving them (and the keep-alive loop) hanging.
-  settleAllPending(new Error('Đã xoá giọng neural'));
-  if (state.voiceId === voiceId) {
-    state.workerState = 'idle';
-    state.voiceId = null;
-    state.phase = null;
-    state.progress = null;
-    state.error = null;
+  if (mode === 'system' || settings.preload === false) {
+    return { ok: true, skipped: mode === 'system' ? 'system' : 'preload-off' };
   }
-  await removeVoice(voiceId);
-  emit('status', await buildStatus());
-  return { ok: true, stored: await listStored() };
+
+  const result = await withTimeout(sendToBackground({ type: MSG.NATIVE_WARM }), 10_000, null);
+  if (!result) {
+    return { ok: false, unavailable: true, error: 'Service worker không phản hồi.' };
+  }
+  applyNativeStatus(result);
+
+  if (result.ok === false) {
+    return {
+      ok: false,
+      unavailable: true,
+      error: native.lastError || 'Chưa cài bộ đọc VieNeu (chạy install.ps1).',
+    };
+  }
+
+  startKeepAlive();
+  return { ok: true, warming: Boolean(result.warming), state: native.state };
+}
+
+async function handleStatus(message) {
+  refreshSystemVoices();
+
+  // The worker passes its host snapshot along; fall back to asking it when this
+  // document is reached directly.
+  const status = message?.native || (await withTimeout(sendToBackground({ type: MSG.NATIVE_STATUS }), 5_000, null));
+  applyNativeStatus(status);
+
+  const reachable = hostReachable();
+  return {
+    ok: true,
+    engine: state.engine,
+    hostState: native.unavailable ? 'unavailable' : native.state,
+    host: reachable
+      ? {
+          state: native.state,
+          protocol: native.protocol,
+          modelLoaded: native.modelLoaded,
+          voices: native.voiceCache?.voices.length ?? 0,
+          lastError: native.lastError,
+        }
+      : null,
+    native: {
+      available: !native.unavailable,
+      state: native.state,
+      modelLoaded: native.modelLoaded,
+      defaultVoice: native.voiceCache?.defaultVoice || null,
+      voices: native.voiceCache?.voices.length || 0,
+    },
+    active: state.active ? { id: state.active.id, engine: state.active.engine } : null,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -787,9 +772,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   switch (message.type) {
     case MSG.SPEAK: {
-      // Acknowledge immediately: warming/downloading can take minutes, and
-      // holding the service worker's message port open for that long risks it
-      // being torn down mid-flight. Progress and errors arrive as events.
+      // Acknowledge immediately: the host answers with events, and holding the
+      // service worker's message port open is not needed for that.
       handleSpeak(message).then(
         (result) => {
           if (result?.ok === false && result.error) {
@@ -806,22 +790,25 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       // A tab that finishes sending STOP is the one that started playback; a
       // tab closing must not silence another tab's reading.
       if (message.tabId == null || activeTab == null || activeTab === message.tabId) {
-        // Invalidate any Speak request that is still awaiting settings, the
-        // model or an AudioContext resume: it must not start playing now.
         speakGeneration += 1;
-        stopPlayback();
+        cancelActive();
       }
       sendResponse({ ok: true });
       return false;
     }
     case MSG.STATUS:
-      return respond(buildStatus());
+      return respond(handleStatus(message));
     case MSG.WARM:
       return respond(handleWarm(message));
-    case MSG.MODEL_DOWNLOAD:
-      return respond(handleModelDownload(message));
-    case MSG.MODEL_REMOVE:
-      return respond(handleModelRemove(message));
+    case MSG.VOICES:
+      return respond(requestVoices({ ...lastSettings, ...(message.settings || {}) }));
+    case MSG.NATIVE_FRAME: {
+      // The service worker owns the native port; every host frame arrives here.
+      // The `seq` inbox / decode chain inside onHostMessage() is unchanged.
+      onHostMessage(message.frame);
+      sendResponse({ ok: true });
+      return false;
+    }
     default:
       return false;
   }
@@ -829,9 +816,84 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
 // This document cannot read settings (no `chrome.storage` here), and the WARM
 // that the service worker sends after creating us can arrive before this
-// listener exists. Announcing ourselves makes the configure step deterministic;
-// the boot() WARM in the service worker stays as a best-effort fast path.
+// listener exists. Announcing ourselves makes the configure step deterministic.
 chrome.runtime
   .sendMessage({ target: TARGET.BACKGROUND, type: MSG.HELLO })
   .catch(() => {});
 
+// ---------------------------------------------------------------------------
+// Service-worker keep-alive
+// ---------------------------------------------------------------------------
+
+// The native port held by the service worker keeps it alive (Chrome 105+) and is
+// what keeps the host warm; this channel is how the worker learns that an audio
+// document exists (to configure a fresh one, and to clear its "tone already
+// requested" flag when we go away). The 20 s ping below is only a cheap extra
+// idle-timer renewal while the document lives - it never reaches the native port
+// and the host's lifetime does not depend on it.
+const KEEPALIVE_PORT = 'readaloud-keepalive';
+const KEEPALIVE_PING_MS = 20_000;
+const KEEPALIVE_RETRY_MS = 1_000;
+const KEEPALIVE_RETRY_MAX_MS = 10_000;
+
+let keepalivePort = null;
+let keepaliveTimer = null;
+let keepalivePing = null;
+let keepaliveDelay = KEEPALIVE_RETRY_MS;
+
+function stopKeepalivePing() {
+  if (keepalivePing) {
+    clearInterval(keepalivePing);
+    keepalivePing = null;
+  }
+}
+
+function connectKeepalive() {
+  if (keepalivePort) return;
+
+  let port;
+  try {
+    port = chrome.runtime.connect({ name: KEEPALIVE_PORT });
+  } catch (error) {
+    // The worker is restarting: retry with a growing delay, never in a tight loop.
+    console.warn('[tts] keep-alive port failed', error);
+    if (!keepaliveTimer) {
+      keepaliveTimer = setTimeout(() => {
+        keepaliveTimer = null;
+        connectKeepalive();
+      }, keepaliveDelay);
+      keepaliveDelay = Math.min(keepaliveDelay * 2, KEEPALIVE_RETRY_MAX_MS);
+    }
+    return;
+  }
+
+  keepalivePort = port;
+  keepaliveDelay = KEEPALIVE_RETRY_MS;
+  port.onMessage.addListener(() => {});
+
+  stopKeepalivePing();
+  keepalivePing = setInterval(() => {
+    try {
+      port.postMessage({ type: 'keepalive', at: Date.now() });
+    } catch {
+      // The onDisconnect handler below reconnects.
+    }
+  }, KEEPALIVE_PING_MS);
+
+  port.onDisconnect.addListener(() => {
+    void chrome.runtime.lastError;
+    stopKeepalivePing();
+    if (keepalivePort === port) keepalivePort = null;
+    // The worker idled out or is reloading. Reconnect (backed off) so it - and
+    // the native host - come back while this document is still alive.
+    if (!keepaliveTimer) {
+      keepaliveTimer = setTimeout(() => {
+        keepaliveTimer = null;
+        connectKeepalive();
+      }, keepaliveDelay);
+      keepaliveDelay = Math.min(keepaliveDelay * 2, KEEPALIVE_RETRY_MAX_MS);
+    }
+  });
+}
+
+connectKeepalive();

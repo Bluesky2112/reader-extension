@@ -1,6 +1,26 @@
 # Native messaging host — đóng gói & cài đặt
 
-Backend TTS cho extension Chrome MV3 **Read Aloud Lite** (`projects/reader-extension`). Quyết định kiến trúc: **phương án B — native messaging host**; nút nổi "🔊 Đọc" giữ nguyên, engine là **stack VieNeu cục bộ của người dùng**, không phải Piper WASM. Tài liệu này là thiết kế + hướng dẫn cài. Mọi chỗ ghi **`cần xác minh khi implement`** là chưa chạy thử trên máy này — không được coi là sự thật.
+Backend TTS cho extension Chrome MV3 **Read Aloud Lite** (`projects/reader-extension`). Quyết định kiến trúc: **phương án B — native messaging host**; nút nổi "🔊 Đọc" giữ nguyên, engine là **stack VieNeu cục bộ của người dùng**, không phải Piper WASM. Tài liệu này là thiết kế + hướng dẫn cài. Bản triển khai thực tế ở `host/` — xem **§0 “Đã triển khai”** và **§12 “Trạng thái xác minh”** cho các chỗ đã đo và các chỗ còn phải kiểm bằng E2E Edge.
+
+## 0. Đã triển khai (implemented as)
+
+Tài liệu này là **nguồn sự thật duy nhất** về protocol; phần dưới mô tả thiết kế, còn đây là những chỗ bản triển khai thực tế nói rõ hơn (đã chạy và đo trên máy này):
+
+| Hạng mục | Đã làm |
+|---|---|
+| Code host | `host/` (không phải `install/readaloud-lite/host/`): `host.py`, `tts_engine.py`, `_smoke.py`, `launcher.cmd`, `install.ps1`, `uninstall.ps1`, `manifest.template.json`, `requirements.txt`, `README.md` |
+| Cắt câu | **90 ký tự**/câu (không phải 120), giữ nguyên dấu câu; soft-split tại dấu cách, không cắt giữa từ |
+| Chặn kích thước | mỗi `audio_b64` **< 800 000 ký tự**; câu nào vượt thì cắt đôi tại dấu cách và tổng hợp từng nửa |
+| Snapshot model | resolve bằng **glob** (`snapshots\*\onnx_update`, codec `snapshots\*`), truyền tường minh `onnx_dir`, `codec_dir`, `backbone_repo`; `HF_HOME` trỏ về thư mục model + `HF_HUB_OFFLINE=1` **do host tự set** (`_prepare_env`), launcher chỉ set lại cho chắc |
+| Khởi động | `prewarm_imports()` chạy trên **main thread** trước khi spawn thread nào (numpy/soundfile/huggingface_hub): nạp native module lần đầu trong worker từng bị treo trong `LoadLibrary` trên máy này |
+| Threading | main thread chỉ đọc frame + trả lời `ping`/`status`/`stop`; **một** worker sở hữu model và ghi frame audio |
+| Guard nạp model | **120 s** → host ghi log và `os._exit(1)` để trình duyệt spawn tiến trình mới (không để treo im lặng) |
+| Timeout | 120 s/câu (`TIMEOUT`); `BUSY` **không** được dùng (single slot, `speak` mới thay `speak` cũ) |
+| `audio_path` | **không triển khai** (chỉ có `audio_b64`) |
+| Giọng | 25 preset đọc từ `voices.json` (`utf-8-sig`), đối chiếu với preset của package, mặc định `Adam bựa`, mọi entry `offline: true` |
+| Cache | LRU 64 câu / 128 MB, khoá `(voice_id, text)` — **không** có speed trong khoá |
+| Preload | bật/tắt trong popup (`preload`), mặc định bật: host + model được warm ngay khi trình duyệt khởi động |
+| Đo được | `ping` 128 ms (gồm 0,08 s prewarm), `list_voices` 4 ms, `warm` 0 ms, nạp model 1,78–1,92 s (OS cache nóng) / 6,2 s lần đầu, frame đầu 0,38 s khi ấm, 0,4–0,9 s/câu, `stop` 0,0 ms, EOF 64 ms |
 
 ## 1. Kiến trúc
 
@@ -11,9 +31,9 @@ Backend TTS cho extension Chrome MV3 **Read Aloud Lite** (`projects/reader-exten
                   · ensure offscreen document · gắn snapshot settings · relay event về UI
                                                                            ▼
                   offscreen.html/.js · AudioContext + SpeechPlayer (hàng đợi gapless)
-                  · giữ port native · decode WAV 48 kHz → AudioBuffer · fallback speechSynthesis
+                  → nhận frame {seq,audio_b64} từ background (MSG.NATIVE_FRAME) → decode WAV 48 kHz → AudioBuffer → fallback speechSynthesis
                                                                            │
-                       chrome.runtime.connectNative("com.readaloudlite.host")
+                  background.js (service worker) → chrome.runtime.connectNative("com.readaloudlite.host")
                        stdio: 4-byte LE length + UTF-8 JSON               ▼
                   launcher.cmd → python.exe host.py · cắt câu · WAV 16-bit mono 48 kHz · log ra file ▼
                   vieneu 3.8.5 + onnxruntime 1.32.0 (.venvs\tts)
@@ -24,7 +44,8 @@ Backend TTS cho extension Chrome MV3 **Read Aloud Lite** (`projects/reader-exten
 | Trạng thái | Chủ sở hữu duy nhất | Ghi chú |
 |---|---|---|
 | `isEnabled`, `engine`, `voiceId`, `rate` | `background.js` (`chrome.storage.sync`) | offscreen không có `chrome.storage` |
-| Port native, AudioContext, hàng đợi phát | `offscreen.js` | port sống theo offscreen document |
+| Port native | `background.js` | sống cùng service worker và giữ SW + host sống (Chrome 105+); offscreen có thể bị đóng sau ~30 s rồi được tạo lại |
+| AudioContext, hàng đợi phát, fallback OS | `offscreen.js` | nhận `MSG.NATIVE_FRAME` từ background, không gọi `connectNative` |
 | Tiến trình host, model, danh sách giọng, cache câu | `host.py` | host không biết tab, không đọc storage |
 | Nút Đọc/Dừng, toast, watchdog 35 s | `content.js` | không tổng hợp, không giữ model |
 | UI chọn giọng/tốc độ | `popup.js` | chỉ ghi settings qua background |
@@ -62,19 +83,23 @@ Phải in `vieneu 3.8.5`, `onnxruntime 1.32.0`, `voices: 25 | first: Adam bựa`
 ```
 
 ```python
-# host/_smoke.py — chạy: python _smoke.py   (mẫu; cần xác minh khi implement)
-import os, soundfile as sf
-from vieneu import Vieneu
-tts = Vieneu(model_dir=os.environ["READALOUD_MODEL"], voices_file=os.environ["READALOUD_VOICES"])
-audio, sr = tts.synthesize("Xin chào, đây là bài kiểm tra giọng đọc.", voice="Adam bựa", speed=1.0)
-sf.write("smoke.wav", audio, sr, subtype="PCM_16"); print("OK", sr, "Hz", len(audio) / sr, "s")
+# host/_smoke.py — chạy: python _smoke.py  (đã triển khai, không còn là mẫu)
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tts_engine import DEFAULT_VOICE, TtsEngine, split_sentences
+
+engine = TtsEngine()                 # READALOUD_MODEL / READALOUD_VOICES (hoặc env)
+engine.load()                        # 1,8–6,2 s trên máy này
+sentence, pause = split_sentences("Xin chào, đây là bài kiểm tra giọng đọc.")[0]
+wav = next(iter(engine.sentence_frames(sentence, pause, DEFAULT_VOICE)))
+open(os.path.join(os.environ["TEMP"], "t2s_smoke.wav"), "wb").write(wav)
 ```
 
-Kỳ vọng `smoke.wav` nghe được ở `48000 Hz`. Package `vieneu` chỉ export `Vieneu`, `factory` (không có `__version__`) — **chốt chữ ký bằng `inspect.signature` ở trên, không đoán tiếp**.
+Kỳ vọng `%TEMP%\t2s_smoke.wav` nghe được ở `48000 Hz` (PCM 16-bit mono). Chữ ký đã xác minh trên máy này: `from vieneu import Vieneu` là **factory** `Vieneu(mode="v3turbo", **kwargs)` trả về object có `.sample_rate`, `.list_preset_voices()`, `.infer(text, voice=…, max_chars=…, apply_watermark=…)`; `speed` **không** phải tham số của `infer` (tốc độ do extension áp bằng `playbackRate`).
 
 ## 3. Hợp đồng host (stdio protocol)
 
-**Framing.** Mỗi message = **4 byte độ dài little-endian uint32** + **payload UTF-8 JSON**, đúng một message mỗi frame; không newline, không ký tự phân cách. `length == 0` khi đọc = **EOF** ⇒ host `sys.exit(0)` ngay (Chrome đã đóng port). Giới hạn cứng **host → trình duyệt ≤ 1 MB/frame** (tính trên JSON đã encode) ⇒ base64 của 48 kHz/16-bit mono chỉ chứa **~7,5 s** audio, nên cắt câu ở **120 ký tự**. Chiều ngược lại ta tự đặt trần mềm **256 KB/frame** (Chrome cho tới 4 GB). Host **chỉ ghi frame vào `sys.stdout.buffer`**; log ra file (§4).
+**Framing.** Mỗi message = **4 byte độ dài little-endian uint32** + **payload UTF-8 JSON**, đúng một message mỗi frame; không newline, không ký tự phân cách. `length == 0` khi đọc = **EOF** ⇒ host `sys.exit(0)` ngay (Chrome đã đóng port). Giới hạn cứng **host → trình duyệt ≤ 1 MB/frame** (tính trên JSON đã encode) ⇒ base64 của 48 kHz/16-bit mono chỉ chứa **~7,5 s** audio, nên cắt câu ở **90 ký tự** và còn chặn cứng theo kích thước (**mỗi `audio_b64` < 800 000 ký tự**). Chiều ngược lại ta tự đặt trần mềm **256 KB/frame** (Chrome cho tới 4 GB). Host **chỉ ghi frame vào `sys.stdout.buffer`**; log ra file (§4).
 
 ```json
 { "type": "ping",        "request_id": "b1" }
@@ -96,21 +121,22 @@ Kỳ vọng `smoke.wav` nghe được ở `48000 Hz`. Package `vieneu` chỉ exp
 { "ok": false, "request_id": "b4", "error": { "code": "CANCELLED", "message": "Đã dừng theo yêu cầu" } }
 ```
 
-Mọi response có dạng `{ok, request_id, ...}`; audio trả bằng `audio_b64` **hoặc** `audio_path`; `error` chỉ khi `ok:false`, dạng `{code, message}` (`message` tiếng Việt hiển thị được, `code` để lập trình). Mã lỗi: `BAD_FRAME`, `BAD_REQUEST`, `TOO_LONG`, `MODEL_MISSING`, `VOICES_MISSING`, `LICENSE_REFUSED`, `SYNTH_FAILED`, `TIMEOUT`, `CANCELLED`, `BUSY`, `UNKNOWN_TYPE`.
+Mọi response có dạng `{ok, request_id, ...}`; audio trả bằng `audio_b64` **hoặc** `audio_path`; `error` chỉ khi `ok:false`, dạng `{code, message}` (`message` tiếng Việt hiển thị được, `code` để lập trình). Mã lỗi: `BAD_FRAME`, `BAD_REQUEST`, `TOO_LONG`, `MODEL_MISSING`, `VOICES_MISSING`, `LICENSE_REFUSED`, `SYNTH_FAILED`, `TIMEOUT`, `CANCELLED`, `UNKNOWN_TYPE`. (`BUSY` có trong bản thiết kế nhưng **không** dùng: chỉ có một slot và `speak` mới thay `speak` cũ.)
 
-- **Chunking:** extension gửi cả khối (≤ 50.000 ký tự, `content.js`); **host cắt câu** theo đúng quy tắc `lib/text.js` (`/(?<=[.!?…])\s+/` rồi `/(?<=[,;:—–])\s+/`), cắt mềm thêm ở 120 ký tự. Mỗi câu một frame, `seq` tăng dần, câu cuối `final:true`, sau đó frame `done`.
+- **Chunking:** extension gửi cả khối (≤ 20.000 ký tự, `content.js`); **host cắt câu** theo đúng quy tắc `lib/text.js` (`/(?<=[.!?…])\s+/` rồi `/(?<=[,;:—–])\s+/`), cắt mềm thêm ở 90 ký tự (và cắt tiếp tại dấu cách nếu base64 của khung vượt 800 000 ký tự). Mỗi câu một frame, `seq` tăng dần, câu cuối `final:true`, sau đó frame `done`.
 - **Single in-flight:** đúng **một** slot tổng hợp. `speak` mới khi đang bận ⇒ huỷ câu đang chạy (như `stop`) rồi phục vụ request mới. Không hàng đợi, không song song.
-- **Cancel:** `stop` trả `{ok:true}` trong **< 150 ms** (không chờ engine); request đang chạy kết thúc bằng `{ok:false, code:"CANCELLED"}`. Extension gọi ngay `SpeechPlayer.stop()`.
-- **Timeout:** frame đầu **60 s** (lần nạp model đầu), frame sau **15 s**, tổng một `speak` **120 s**; host tự trần **120 s/câu** → `TIMEOUT`. `cần xác minh khi implement`: đo thời gian nạp lạnh/ấm.
+- **Cancel:** `stop` trả `{ok:true}` trong **< 300 ms** (không chờ engine); request đang chạy kết thúc bằng `{ok:false, code:"CANCELLED"}`. Extension gọi ngay `SpeechPlayer.stop()`.
+- **Timeout (đã triển khai):** host chặn **120 s/câu** → `TIMEOUT`, và có **guard 120 s cho lần nạp model** (ghi log rồi `os._exit(1)` để trình duyệt spawn tiến trình sạch). Phía extension: watchdog **35 s** ở `content.js`, được `alive` (5 s/lần) re-arm nên không bắn nhầm trong lúc chờ nạp model.
 - **Host crash/restart:** port phát `onDisconnect`; đọc `chrome.runtime.lastError.message` (`"Specified native messaging host not found."`, `"Access to the specified native messaging host is forbidden."`, hoặc rỗng = host chết). Reconnect backoff 250→500→1000→2000→4000 ms (5 lần, ~7,75 s), mỗi lần `ping`. Quá 5 lần ⇒ `nativeUnavailable` cho cả phiên tab, phát `{type:"engine", engine:"system", reason:"native-unavailable"}` và chuyển giọng hệ điều hành. `speak` đang dở phải trả lỗi, không treo.
-- **Host orphan:** EOF trên stdin là tín hiệu chính; thêm watchdog 5 s kiểm tra `os.getppid()` đổi ⇒ thoát, tránh tiến trình mồ côi giữ ~600 MB RAM.
+- **Host orphan:** EOF trên stdin là tín hiệu chính; thêm watchdog 2 s kiểm tra `os.getppid()` đổi ⇒ thoát, tránh tiến trình mồ côi giữ ~600 MB RAM.
 
-**`audio_path`** có trong hợp đồng nhưng **tắt mặc định** (`ALLOW_AUDIO_PATH=0`): offscreen là extension page, **không `fetch()` được `file:///...`**, và ta không mở thêm HTTP server nội bộ. Muốn dùng phải thêm kênh riêng — `cần xác minh khi implement`.
+**`audio_path` không được triển khai.** Offscreen là extension page, **không `fetch()` được `file:///...`**, và ta không mở thêm HTTP server nội bộ; host chỉ trả `audio_b64`.
 
 ## 4. Bố cục implementation của host
 
 ```
-install/readaloud-lite/host/{ host.py, tts_engine.py, launcher.cmd, requirements.txt, README.md }
+host/{ host.py, tts_engine.py, _smoke.py, launcher.cmd, requirements.txt,
+       install.ps1, uninstall.ps1, manifest.template.json, README.md }
 ```
 
 ```python
@@ -149,7 +175,7 @@ def main():
         handle(msg, out)                                  # router: ping/list_voices/status/speak/stop
 ```
 
-- `tts_engine.py`: `load()` lười ở `speak` đầu; `split_sentences()` (bản Python của `lib/text.js`, trần 120 ký tự); `synthesize(sentence, voice_id, speed) -> (wav_bytes, sr, ms)`; **cache LRU** theo `(voice_id, speed, text)` tối đa 64 câu / 128 MB; đọc `voices.json` với `encoding="utf-8-sig"`; **không** `subprocess`, **không** `os.system`.
+- `tts_engine.py`: `load()` lười và khoá bằng `threading.Lock`; `split_sentences(text, max_chars=90) -> [(sentence, tail_pause_ms)]` (giữ dấu câu; phẩy 150 ms, `.!?…` 420 ms, xuống dòng 600 ms); `sentence_frames()` trả WAV 16-bit mono 48 kHz (silence cuối câu đã ghép vào PCM, giới hạn 800 000 ký tự base64/khung); **cache LRU** PCM theo `(voice_id, text)` tối đa 64 câu / 128 MB; đọc `voices.json` với `encoding="utf-8-sig"`; **không** `subprocess`, **không** `os.system`.
 - `launcher.cmd` — entry point Chrome gọi:
 
 ```bat
@@ -164,7 +190,7 @@ set "READALOUD_VOICES=%APPDATA%\CVSS\voices\voices.json"
 "%READALOUD_PY%" -u "%~dp0host.py"
 ```
 
-**Không bao giờ** `>` hay `2>&1` trong launcher — stdout là kênh protocol, log do `host.py` tự ghi. `-u` để không buffer. `pythonw.exe` có thể để `sys.stdout is None` (`cần xác minh khi implement`); Chrome spawn host không console nên `launcher.cmd` không nhấp nháy cửa sổ. Nếu bản trình duyệt nào từ chối `.cmd` làm `path`, dự phòng: trỏ thẳng `python.exe` với `host.py` ở `argv` (`cần xác minh khi implement`).
+**Không bao giờ** `>` hay `2>&1` trong launcher — stdout là kênh protocol, log do `host.py` tự ghi. Launcher đã set sẵn `HF_HUB_OFFLINE=1`, `HF_HUB_DISABLE_SYMLINKS_WARNING=1`, `HF_HUB_DISABLE_TELEMETRY=1`, `TRANSFORMERS_OFFLINE=1` (host set lại trong `_prepare_env` nên chạy tay cũng giống). Dùng `python.exe -u`, **không** dùng `pythonw.exe` (nó có thể để `sys.stdout is None`); Chrome spawn host không console nên `launcher.cmd` không nhấp nháy cửa sổ. `.cmd` làm `path` **chưa** được xác minh trên Edge/Chrome thật (⏳ E2E); nếu bị từ chối thì dự phòng: trỏ thẳng `python.exe` với `host.py` ở `argv`.
 
 ## 5. Manifest native host + registry
 
@@ -229,13 +255,13 @@ Gỡ: `Remove-Item "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$name" -R
 { "permissions": ["storage", "offscreen", "nativeMessaging"], "minimum_chrome_version": "116" }
 ```
 
-Reason offscreen giữ `AUDIO_PLAYBACK` (không cần `WORKERS`). ⚠️ Test hiện tại `tests/extension.test.js` khẳng định permissions **đúng bằng** `[offscreen, storage]` ⇒ sẽ fail khi thêm quyền; tester phải cập nhật test trong cùng task.
+Reason offscreen giữ `AUDIO_PLAYBACK` (không cần `WORKERS`). `manifest.json` đã thêm `nativeMessaging`, bỏ `wasm-unsafe-eval`/COEP/COOP (không còn WASM). `tests/extension.test.js` đã được cập nhật cùng engine: permissions **đúng bằng** `[storage, offscreen, nativeMessaging]`, CSP chỉ `'self'`, không còn `wasm-unsafe-eval`/COEP/COOP.
 
-Dùng `connectNative`, **không** `sendNativeMessage` (cái sau mở tiến trình mới mỗi message ⇒ nạp lại 581 MB mỗi lần):
+Port native sống trong **background.js (service worker)**, KHÔNG phải offscreen document: Chromium chỉ cấp `chrome.runtime` messaging subset cho offscreen, `connectNative` là `undefined` ở đó (đã tái hiện trong E2E). Offscreen nhận frame qua `MSG.NATIVE_FRAME`, gửi `MSG.NATIVE_SPEAK/STOP/VOICES/STATUS`; background giữ một port duy nhất cho cả phiên.
 
 ```js
 const HOST_NAME = 'com.readaloudlite.host';
-let port = chrome.runtime.connectNative(HOST_NAME);
+let port = chrome.runtime.connectNative(HOST_NAME); // background.js (service worker), không phải offscreen
 port.onMessage.addListener(routeFromHost);
 port.onDisconnect.addListener(() => {
   const err = chrome.runtime.lastError?.message || '';
@@ -246,7 +272,7 @@ port.onDisconnect.addListener(() => {
 port.postMessage({ type: 'ping', request_id: crypto.randomUUID() });
 ```
 
-Một port duy nhất cho cả phiên; khi Chrome đóng offscreen document (~30 s sau hết audio) host thoát theo EOF, lần sau mở lại port và nạp lại model từ đĩa. `cần xác minh khi implement`: `chrome.runtime.connectNative` có khả dụng trong **offscreen document** hay không — nếu không, **Plan B**: service worker giữ port và chuyển tiếp frame base64 sang offscreen (offscreen chỉ còn AudioContext + `SpeechPlayer`); phía host không đổi.
+Một port duy nhất trong **background.js** cho cả phiên. Với preload bật (mặc định) port native giữ service worker + host sống và model nằm trong RAM; offscreen document có thể bị Chrome đóng sau ~30 s không phát audio nhưng lần đọc sau chỉ tạo lại document và dùng lại host ấm (không nạp model). Với preload tắt, background chủ động đóng offscreen và ngắt port → host thoát theo EOF và lần đọc sau nạp lại model từ đĩa. **Đã xác minh E2E thật (headless Edge 159, 2026-12-13, `npm run test:e2e` PASS):** service worker load → content script inject (isolated world) → bôi đen → nút "Đọc" → host sinh **4 frame** WAV thật (`first_frame=0,37 s`, đọc thứ hai 0,27 s) → UI về idle, không toast lỗi; popup liệt kê **25 giọng**, mặc định **Adam bựa**, chọn "Trúc Ly" được lưu và lần đọc sau dùng đúng giọng. Plan B (port trong service worker) là thiết kế **được dùng**, không phải phương án dự phòng.
 
 | Tình huống | Hành vi |
 |---|---|
@@ -255,19 +281,21 @@ Một port duy nhất cho cả phiên; khi Chrome đóng offscreen document (~30
 | host chết giữa câu | giữ chunk đã phát, bỏ câu dở, reconnect 5 lần, vẫn lỗi → fallback OS voice |
 | `MODEL_MISSING`/`VOICES_MISSING` | toast nêu **đúng đường dẫn** thiếu; không tự tải |
 | `LICENSE_REFUSED` | toast "Model yêu cầu cấp phép phi thương mại" — **không** có nút bypass |
-| frame đầu > 60 s | huỷ request + `stop`, toast timeout |
+| host không gửi `alive`/frame trong 35 s | content watchdog huỷ request + toast; host tự `TIMEOUT` **120 s/câu** |
 
-Popup: khi engine = native, gọi `list_voices` để render **25 `<option>`** (mặc định `Adam bựa`), **ẩn** nút "Tải giọng"/progress 63 MB. `voiceOrDefault()` và `DEFAULTS.voiceId` phải chấp nhận id **không có trong `PIPER_VOICES`** cho nhánh native, nếu không mọi lựa chọn bị ghi đè về giọng Piper. Luồng đọc giữ nguyên: `mouseup` → nút "🔊 Đọc" → `tts/speak` → watchdog 35 s; `Esc`/Dừng → `tts/stop` → host `stop` + `SpeechPlayer.stop()`. Đổi giọng giữa lúc đọc = `stop` cũ + `speak` mới.
+Popup: gọi `tts/voices` → host `list_voices` để render **25 `<option>`** (nhãn kèm `· offline`), mặc định `Adam bựa`; nút "Tải giọng"/progress 63 MB đã bị xoá cùng engine Piper. `voiceOrDefault()` chấp nhận **mọi** id không rỗng (chỉ rỗng mới rơi về `Adam bựa`), vì danh sách giọng do host quyết định; `PIPER_VOICES` không còn tồn tại. Popup còn có checkbox **"Nạp sẵn VieNeu khi mở trình duyệt"** (`preload`, mặc định bật, kèm ghi chú RAM 600–900 MB). Luồng đọc giữ nguyên: `mouseup` → nút "🔊 Đọc" → `tts/speak` → watchdog 35 s; `Esc`/Dừng → `tts/stop` → host `stop` + `SpeechPlayer.stop()`. Đổi giọng giữa lúc đọc = `stop` cũ + `speak` mới.
 
 ## 7. Bố cục đóng gói
 
 ```
-install/readaloud-lite/
-  extension/        # chính là projects/reader-extension (load unpacked) hoặc .crx đã ký
-  host/             # host.py, tts_engine.py, launcher.cmd, requirements.txt, README.md
-  install.ps1       # kiểm tra venv → copy host → ghi manifest → set registry
-  uninstall.ps1     # xoá registry + %LOCALAPPDATA%\ReadAloudLite
-  README.md
+projects/reader-extension/          # chính là extension (load unpacked) hoặc .crx đã ký
+  manifest.json, background.js, content.js, popup.*, offscreen.*
+  lib/                               # constants.js, native.js, text.js, playback.js
+  host/                              # host.py, tts_engine.py, _smoke.py, launcher.cmd,
+                                     # requirements.txt, README.md
+  host/install.ps1                   # kiểm tra venv → copy host → ghi manifest → set registry
+  host/uninstall.ps1                 # xoá registry + %LOCALAPPDATA%\ReadAloudLite
+  host/manifest.template.json        # mẫu manifest native (install.ps1 ghi manifest trực tiếp)
 ```
 
 Zip phát hành `readaloud-lite-<version>.zip` chứa nguyên cây trên. **Không** đóng gói model, `voices.json`, venv, `tests/`, `.scratch/`. Nâng cấp: chạy lại `install.ps1` (copy đè `%LOCALAPPDATA%\ReadAloudLite\host`) → **Reload** card extension → mở lại tab. **Đường dẫn registry không đổi** giữa các bản nên không cần gỡ trước. Host cũ giữ RAM tới khi port đóng; nếu còn: `Get-Process python | ? { $_.Path -like '*\.venvs\tts\*' } | Stop-Process`. Host trả `protocol: 1`; extension từ chối `protocol` khác ⇒ "cài lại host".
@@ -288,10 +316,10 @@ Zip phát hành `readaloud-lite-<version>.zip` chứa nguyên cây trên. **Khô
    [IO.File]::WriteAllText("$env:LOCALAPPDATA\ReadAloudLite\native\$name.json", $json, (New-Object Text.UTF8Encoding($false)))
    ```
 5. Set registry bằng snippet §5 (chỉ trình duyệt thực có trên máy).
-6. `edge://extensions` hoặc `chrome://extensions` → Developer mode → **Load unpacked** → `install\readaloud-lite\extension` (hoặc **Reload**).
+6. `edge://extensions` hoặc `chrome://extensions` → Developer mode → **Load unpacked** → thư mục repo `projects\reader-extension` (hoặc **Reload**).
 7. Popup: **25 giọng**, mặc định `Adam bựa`, không còn nút "Tải giọng".
-8. Bôi đen một câu → **🔊 Đọc**. Lần đầu host nạp model ~581 MB: ngân sách mục tiêu ≤ 8 s tới âm đầu tiên (`cần xác minh khi implement`). Các câu sau: mục tiêu 0,6–1,2 s cho câu 60–90 ký tự.
-9. Sau ~30 s im lặng Chrome đóng offscreen, host thoát theo EOF; lần đọc kế nạp lại model từ đĩa (không mạng) — đo lại thời gian "ấm" này.
+8. Bôi đen một câu → **🔊 Đọc**. Đo thật: nạp model **1,78–1,92 s** khi OS cache còn nóng, **6,2 s** ở lần đầu trên máy; khung audio đầu tiên **0,38 s** khi host đã ấm và 1,4–3,0 s nếu chính cú bấm phải trả giá nạp model; mỗi câu sau đó 0,4–0,9 s (60–90 ký tự); câu đã cache ~5 ms.
+9. **Preload bật (mặc định):** port native trong **background.js** giữ service worker + host sống và model nằm trong RAM (~600–900 MB) — đây là thứ làm cú bấm đầu tiên nhanh. Offscreen document (AudioContext) có thể bị Chrome đóng sau ~30 s không phát audio; lần bấm sau tạo lại document (vài ms) và dùng lại host/model đã ấm, không nạp lại. **Preload tắt:** background chủ động đóng offscreen và ngắt port ⇒ host thoát theo EOF (đo 64 ms) và RAM được trả lại; lần đọc kế nạp lại từ đĩa (không mạng).
 
 ## 9. Xử lý sự cố
 
@@ -314,19 +342,21 @@ Zip phát hành `readaloud-lite-<version>.zip` chứa nguyên cây trên. **Khô
 | 15 | `BAD_FRAME` ngay sau ping | stdout bị redirect ra file/log; text mode dịch `\n`→`\r\n` | bỏ mọi `>`/`2>&1`; `msvcrt.setmode(O_BINARY)` |
 | 16 | Chạy trên Edge OK, Chrome lỗi | ID khác vì thiếu `key`, hoặc khoá Chrome chưa tạo | thêm `key`; tạo cả hai khoá registry |
 | 17 | Đọc xong vẫn giữ ~600 MB RAM | port chưa đóng, offscreen còn sống | bình thường; hoặc `Stop-Process` python của venv |
+| 18 | Bôi đen **không thấy nút Đọc** ngay sau Load unpacked/Reload | MV3 chỉ tự chạy content script ở tab mới; tab mở trước đó chưa được inject | mở tab mới hoặc F5 tab đang dùng; kiểm chứng bằng `npm.cmd run test:e2e` (dùng tab mới) |
 
 ## 10. Bảo mật & quyền riêng tư
 
 - **Văn bản không rời máy.** Không HTTP, không telemetry, không API key; host chỉ đọc đĩa cục bộ và ghi `%LOCALAPPDATA%`.
 - **Không nối text vào shell**: text chỉ đi trong JSON, truyền như tham số Python; cấm `os.system`, `subprocess(shell=True)`, cấm dựng đường dẫn file từ text người dùng.
-- **Trần kích thước**: `content.js` cắt 50.000 ký tự; host thêm trần **20.000 ký tự/`speak`** (`TOO_LONG`) và **120 ký tự/câu** để trang độc hại không đẩy payload khổng lồ vào RAM.
-- **Log không chứa nội dung**: chỉ `request_id`, `len(text)`, `voice_id`, thời gian, mã lỗi; mọi log/notification đi qua `redact()`, không ghi token/secret.
+- **Trần kích thước**: `content.js` cắt 20.000 ký tự; host thêm trần **20.000 ký tự/`speak`** (`TOO_LONG`), **90 ký tự/câu**, và **< 800 000 ký tự base64/khung** để trang độc hại không đẩy payload khổng lồ vào RAM.
+- **Log không chứa nội dung**: chỉ `request_id`, `len(text)`, `voice_id`, thời gian, mã lỗi; không ghi nội dung văn bản hay token/secret.
 - **Model + giọng là bản sao cục bộ của người dùng**: **không** đóng gói lại, không upload, không chia sẻ. Model có cổng `ALLOW_NONCOMMERCIAL` — host chỉ dùng, không vô hiệu hoá.
 - Bề mặt: chạy quyền user, không mở cổng mạng, registry ở `HKCU` nên không ảnh hưởng user khác.
 
 ## 11. Checklist E2E thủ công
 
-- [ ] Load unpacked `install\readaloud-lite\extension`; `edge://extensions` không báo lỗi.
+- [ ] `npm.cmd run test:e2e` PASS (script tự load unpacked Edge, bôi đen, bấm Đọc, kiểm `host.log` có `speak done ... frames>0`, UI về idle, popup 25 giọng).
+- [ ] Load unpacked thư mục repo `projects\reader-extension`; `edge://extensions` không báo lỗi.
 - [ ] Popup hiện **25 giọng**, mặc định `Adam bựa`, không có nút "Tải giọng".
 - [ ] `host.log` có dòng `host start`; `ping` trả `protocol: 1`.
 - [ ] Bôi đen đoạn văn → nút "🔊 Đọc" hiện đúng chỗ con trỏ.
@@ -339,12 +369,17 @@ Zip phát hành `readaloud-lite-<version>.zip` chứa nguyên cây trên. **Khô
 - [ ] Kill host giữa lúc đọc → toast lỗi + fallback OS voice, UI không treo, watchdog không bắn nhầm.
 - [ ] Chạy `uninstall.ps1` rồi đọc lại → toast "Chưa cài bộ đọc VieNeu", vẫn có tiếng bằng giọng OS.
 - [ ] Reload extension khi host đang chạy → host cũ thoát, port mới chạy, không có python mồ côi.
-- [ ] Sau ~35 s im lặng: `Get-Process python` không còn tiến trình host (EOF hoạt động).
+- [ ] **Preload tắt**: sau khi đọc xong ~30 s (offscreen bị đóng), `Get-Process python` không còn tiến trình host (EOF hoạt động). **Preload bật**: host vẫn sống để giữ model ấm — đúng thiết kế, không phải rò rỉ.
 
-## 12. Cần xác minh khi implement
+## 12. Trạng thái xác minh
 
-1. Chữ ký thật của `Vieneu`/`factory` (package chỉ export `Vieneu`, `factory`) và tên cờ `ALLOW_NONCOMMERCIAL`.
-2. `chrome.runtime.connectNative` có khả dụng trong **offscreen document** MV3 (nếu không → Plan B §6).
-3. Chrome/Edge trên Windows có nhận `launcher.cmd` làm `path` hay bắt buộc `.exe`.
-4. `pythonw.exe` có giữ `sys.stdout` hợp lệ khi spawn không console.
-5. Thời gian nạp model **lạnh**/**ấm**, độ trễ mỗi câu (để chốt timeout §3), và giới hạn 1 MB host→browser trên bản trình duyệt thực tế (đo bằng frame ~900 KB).
+| # | Hạng mục | Trạng thái |
+|---|---|---|
+| 1 | Chữ ký `Vieneu(...)` / `infer(...)` | ✅ đã xác minh: `Vieneu(mode=..., backend="onnx", onnx_dir=..., codec_dir=..., backbone_repo=..., threads=...)`; `infer(text, voice=..., max_chars=..., apply_watermark=False)`; `.sample_rate == 48000` |
+| 2 | Cờ `ALLOW_NONCOMMERCIAL` | ⚠️ package `vieneu` **không** có cờ này; host tự cài cổng: đặt `ALLOW_NONCOMMERCIAL=0/false` ⇒ `LICENSE_REFUSED`, không bypass |
+| 3 | `chrome.runtime.connectNative` trong **offscreen document** | ✗ **không khả dụng** (undefined) — Plan B đã dùng: port nằm trong **background.js**, offscreen relay qua `MSG.NATIVE_FRAME`; E2E PASS chứng minh luồng đầy đủ |
+| 4 | `.cmd` làm `path` của native host | ✅ đã xác minh E2E thật: Edge spawn `launcher.cmd` → `python.exe` → `host.log` có `host start`/`speak done` |
+| 5 | `pythonw.exe` giữ `sys.stdout` | ➖ không dùng: launcher gọi `python.exe -u`, Chrome spawn không console nên không có cửa sổ |
+| 6 | Thời gian nạp model lạnh/ấm, độ trễ mỗi câu | ✅ đã đo: 1,78–1,92 s (cache nóng) / 6,2 s (lần đầu), 0,38 s frame đầu khi ấm, 0,4–0,9 s/câu |
+| 7 | Giới hạn 1 MB host→browser | ✅ an toàn theo thiết kế: mỗi khung < 800 000 ký tự base64 (frame lớn nhất đo được ~340 000) |
+| 8 | Nạp native module lần đầu trong worker | ✅ đã gặp lỗi treo thật trong `LoadLibrary` (numpy); sửa bằng `prewarm_imports()` trên main thread |
