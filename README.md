@@ -5,6 +5,7 @@ Giọng đọc mặc định là **VieNeu v3 Turbo** chạy cục bộ trong m�
 Python trên máy: 25 giọng Việt (mặc định `Adam bựa`), 48 kHz, offline, không gửi văn bản
 lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng hệ điều hành và báo lý do.
 
+> **Mới bắt đầu?** Hướng dẫn cài đặt từ số 0 đến câu đầu tiên: [`docs/setup.md`](docs/setup.md).
 > Vì sao chọn kiến trúc này (kèm số đo và chi phí): [`docs/why-vieneu.md`](docs/why-vieneu.md).
 > Thiết kế, protocol, registry, bảo mật: [`docs/native-host-packaging.md`](docs/native-host-packaging.md).
 > Cài nhanh: [`docs/native-host.md`](docs/native-host.md) · Code host: [`host/README.md`](host/README.md).
@@ -35,6 +36,9 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
   trên đĩa và ghi log `%LOCALAPPDATA%\ReadAloudLite\host.log` (không ghi nội dung văn bản).
 
 ## Cài đặt
+
+> Hướng dẫn đầy đủ từ máy trống (yêu cầu, cài native host, load unpacked, kiểm tra, xử lý sự cố,
+> gỡ cài đặt): [`docs/setup.md`](docs/setup.md). Dưới đây là bản tóm tắt nhanh.
 
 1. Cài native host (một lần, không cần admin):
 
@@ -70,6 +74,7 @@ lib/playback.js         Hàng đợi phát gapless, hỗ trợ playbackRate (có
 host/host.py            Vòng stdio native host: 4-byte LE + UTF-8 JSON, worker + watchdog.
 host/tts_engine.py      Nạp lười VieNeu, 25 giọng, chia câu, PCM 16-bit mono 48 kHz, cache.
 host/install.ps1        Cài/gỡ host, ghi registry HKCU (idempotent, không cần admin).
+docs/setup.md          Hướng dẫn cài đặt từ số 0: native host, load unpacked, kiểm tra, xử lý sự cố.
 docs/why-vieneu.md      Vì sao chọn kiến trúc này (tiếng Việt, kèm số đo).
 tests/                  Unit + tích hợp host thật (`host-protocol.test.js`) + E2E Edge (`e2e/`).
 ```
