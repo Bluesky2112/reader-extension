@@ -6,6 +6,10 @@ other. Nothing here is imported by the extension; `install.ps1` copies this
 folder to `%LOCALAPPDATA%\ReadAloudLite\host`, **generates** `launcher.cmd` from
 the paths it detected, and registers the native manifest.
 
+**Blank machine / first install:** see [`../docs/setup.md`](../docs/setup.md) for
+where to download Python 3.11, the TTS packages, the Hugging Face model and how to
+create `voices.json` (plus every config flag).
+
 | File | Purpose |
 |---|---|
 | `host.py` | stdio loop: 4-byte LE length + UTF-8 JSON, threaded router, log, watchdog |
@@ -24,10 +28,10 @@ Pass `-PythonPath`, `-ModelDir`, `-VoicesFile` (or set `READALOUD_PY`,
 
 | Item | Detection order | Notes |
 |---|---|---|
-| Python | `-PythonPath` → `READALOUD_PY` → `%LOCALAPPDATA%\ReadAloudLite\venv\Scripts\python.exe` → `python`/`python3` on PATH | 3.11, 64-bit. PATH is the last resort (a dedicated venv wins); only a real `python.exe` is accepted — the 0-byte Microsoft Store alias and `.cmd`/`.bat` shims are skipped. Missing = **hard error** with `uv venv` + `pip install -r host\requirements.txt` instructions |
-| Packages | `vieneu 3.8.5`, `onnxruntime 1.32.0`, `soundfile 0.14.0`, `librosa 0.11.0` | installer warns loudly (never fails) when `site-packages` next to the detected python lacks them — a PATH interpreter gets an explicit "this is not the TTS venv" hint |
-| Model | `-ModelDir` → `READALOUD_MODEL` → `HF_HOME` → `%LOCALAPPDATA%\ReadAloudLite\models` | HF-cache layout, `hub\` inside, ~581 MB. Missing = warning (`MODEL_MISSING`) |
-| Voices | `-VoicesFile` → `READALOUD_VOICES` → `%APPDATA%\CVSS\voices\voices.json` | schema 2, 25 names, default `Adam bựa`. Missing = warning (`VOICES_MISSING`) |
+| Python | `-PythonPath` → `READALOUD_PY` → `%LOCALAPPDATA%\ReadAloudLite\venv\Scripts\python.exe` → `python`/`python3` on PATH | 3.11, 64-bit; download from <https://www.python.org/downloads/windows/> (Windows installer 64-bit). PATH is the last resort (a dedicated venv wins); only a real `python.exe` is accepted — the 0-byte Microsoft Store alias and `.cmd`/`.bat` shims are skipped. Missing = **hard error** with `uv venv` + `pip install -r host\requirements.txt` instructions |
+| Packages | `vieneu 3.8.5`, `onnxruntime 1.32.0`, `soundfile 0.14.0`, `librosa 0.11.0` | installed from PyPI with `pip install -r host\requirements.txt` into the TTS venv. Installer warns loudly (never fails) when `site-packages` next to the detected python lacks them — a PATH interpreter gets an explicit "this is not the TTS venv" hint |
+| Model | `-ModelDir` → `READALOUD_MODEL` → `HF_HOME` → `%LOCALAPPDATA%\ReadAloudLite\models` | downloaded from Hugging Face (`pnnbao-ump/VieNeu-TTS-v3-Turbo` + `OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX`, see `docs/setup.md` step 3); HF-cache layout, `hub\` inside, ~581 MB (only the backbone `onnx_update/*` subset ~475 MB + codec ~91 MB — the full backbone repo is ~10 GB and not used). Missing = warning (`MODEL_MISSING`) |
+| Voices | `-VoicesFile` → `READALOUD_VOICES` → `%APPDATA%\CVSS\voices\voices.json` | schema 2, 25 names, default `Adam bựa`; create from the installed `vieneu` presets or copy from another machine (`docs/setup.md` step 4). Missing = warning (`VOICES_MISSING`) |
 | Rights | — | write access to `HKCU` — **no admin required** |
 
 The model, `voices.json` and the venv are **never** copied into the repo or the
@@ -61,12 +65,19 @@ and calls `infer(text, voice=<id>, max_chars=len(text), apply_watermark=False)`.
 
 ## Install / uninstall
 
+Run from the repository root (the folder with `manifest.json`):
+
 ```powershell
-cd projects\reader-extension
 powershell -ExecutionPolicy Bypass -File .\host\install.ps1              # auto-detect, no admin
 powershell -ExecutionPolicy Bypass -File .\host\install.ps1 -WhatIf      # print only, change nothing
 powershell -ExecutionPolicy Bypass -File .\host\uninstall.ps1            # removes keys + %LOCALAPPDATA%\ReadAloudLite
 ```
+
+> `uninstall.ps1` deletes the whole `%LOCALAPPDATA%\ReadAloudLite` folder, which
+> by default also contains `venv\` and `models\`. Keep those outside that folder
+> (and pass `-PythonPath` / `-ModelDir`) if you want to preserve them across an
+> uninstall — move a model if you like, but do **not** move a venv; create a new
+> venv at the new location. `%APPDATA%\CVSS\voices\voices.json` is not touched.
 
 On a machine whose paths differ, pass them instead of editing generated files:
 
@@ -82,8 +93,11 @@ On a machine whose paths differ, pass them instead of editing generated files:
 sets `(Default)` of `HKCU\Software\{Google\Chrome|Microsoft\Edge|Chromium|BraveSoftware\Brave-Browser}\NativeMessagingHosts\com.readaloudlite.host`
 to that JSON path. Re-running it upgrades in place and regenerates the launcher.
 `-InstallDir` (default `%LOCALAPPDATA%\ReadAloudLite`) installs side by side;
-pass the same one to `uninstall.ps1` (add `-Force` there when the folder is
-outside `%LOCALAPPDATA%`, e.g. a portable install on another drive).
+pass the same one to `uninstall.ps1`. For safety, `uninstall.ps1` only deletes an
+explicit `-InstallDir` whose leaf is named `ReadAloudLite` **and** that lives
+under `%LOCALAPPDATA%`; anything else (e.g. a portable install on another drive)
+is refused unless `-Force` is given. Add `-Verbose` to `install.ps1` to print
+every rejected candidate path and why; `-WhatIf` previews without changing anything.
 
 ## Protocol
 

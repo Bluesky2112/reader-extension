@@ -37,13 +37,31 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
 
 ## Cài đặt
 
-> Hướng dẫn đầy đủ từ máy trống (yêu cầu, cài native host, load unpacked, kiểm tra, xử lý sự cố,
-> gỡ cài đặt): [`docs/setup.md`](docs/setup.md). Dưới đây là bản tóm tắt nhanh.
+> Hướng dẫn đầy đủ từ **máy trống** (tải gì, tải ở đâu, lệnh từng bước, cấu hình, kiểm tra,
+> xử lý sự cố, gỡ cài đặt): [`docs/setup.md`](docs/setup.md). Dưới đây là bản tóm tắt nhanh.
+>
+> **Tải ở đâu:** repo công khai <https://github.com/Bluesky2112/reader-extension>. Extension
+> **không có trên Chrome Web Store** — bạn tải mã nguồn rồi nạp bằng **Load unpacked** (bước 2).
 
-1. Cài native host (một lần, không cần admin):
+0. Chuẩn bị trên máy mới (chi tiết + lệnh ở [`docs/setup.md`](docs/setup.md)):
+   - Tải mã nguồn: `git clone https://github.com/Bluesky2112/reader-extension.git` (hoặc
+     [ZIP main](https://github.com/Bluesky2112/reader-extension/archive/refs/heads/main.zip)).
+     Tránh đặt repo trong `Program Files` hoặc thư mục đồng bộ OneDrive.
+   - Cài **Python 3.11 64-bit** (<https://www.python.org/downloads/windows/>), tạo venv tại
+     `%LOCALAPPDATA%\ReadAloudLite\venv` rồi
+     `pip install -r .\host\requirements.txt` (packages `vieneu`, `onnxruntime`, `soundfile`,
+     `librosa` — tải từ PyPI).
+   - Tải model (~581 MB) từ Hugging Face vào `%LOCALAPPDATA%\ReadAloudLite\models`:
+     [`pnnbao-ump/VieNeu-TTS-v3-Turbo`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo)
+     (chỉ subset `onnx_update/*`, ~475 MB — **không** tải cả repo ~10 GB)
+     + [`OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX`](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX).
+   - Tạo `%APPDATA%\CVSS\voices\voices.json` (25 giọng: dán trực tiếp hoặc sinh từ package
+     `vieneu` — xem `docs/setup.md` bước 4).
+   - Chỉ khi chạy test: cài **Node.js ≥ 22** từ <https://nodejs.org/en/download/>.
+
+1. Cài native host (một lần, không cần admin) — tại thư mục gốc repo (nơi có `manifest.json`):
 
    ```powershell
-   cd projects\reader-extension
    powershell -ExecutionPolicy Bypass -File .\host\install.ps1
    ```
 
@@ -59,7 +77,9 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
 3. Popup phải hiện **25 giọng**, mặc định `Adam bựa`, và báo `VieNeu (native)`.
 4. Bôi đen văn bản → **🔊 Đọc**.
 
-Gỡ: `powershell -ExecutionPolicy Bypass -File .\host\uninstall.ps1`.
+Gỡ: `powershell -ExecutionPolicy Bypass -File .\host\uninstall.ps1` — đọc cảnh báo về
+venv/model nằm trong `%LOCALAPPDATA%\ReadAloudLite` (bị xoá cùng thư mục cài host) ở
+[`docs/setup.md`](docs/setup.md) bước 11 trước khi gỡ.
 
 ## Kiến trúc
 
@@ -73,7 +93,8 @@ lib/text.js             Cắt câu/mệnh đề cho fallback giọng OS (có ki�
 lib/playback.js         Hàng đợi phát gapless, hỗ trợ playbackRate (có kiểm thử).
 host/host.py            Vòng stdio native host: 4-byte LE + UTF-8 JSON, worker + watchdog.
 host/tts_engine.py      Nạp lười VieNeu, 25 giọng, chia câu, PCM 16-bit mono 48 kHz, cache.
-host/install.ps1        Cài/gỡ host, ghi registry HKCU (idempotent, không cần admin).
+host/install.ps1        Cài host, ghi registry HKCU (idempotent, không cần admin).
+host/uninstall.ps1      Gỡ host: xoá registry HKCU + thư mục cài đặt.
 docs/setup.md          Hướng dẫn cài đặt từ số 0: native host, load unpacked, kiểm tra, xử lý sự cố.
 docs/why-vieneu.md      Vì sao chọn kiến trúc này (tiếng Việt, kèm số đo).
 tests/                  Unit + tích hợp host thật (`host-protocol.test.js`) + E2E Edge (`e2e/`).
@@ -103,7 +124,7 @@ npm.cmd test        # unit + tích hợp host thật: node --test "tests/**/*.te
 npm.cmd run test:e2e # E2E Edge thật: load unpacked, bôi đen → Đọc → host.log speak done
 ```
 
-Yêu cầu Node >= 22. Trên Windows, PowerShell có thể chặn `npm.ps1` (execution policy):
+Yêu cầu Node >= 22 (<https://nodejs.org/en/download/>). Trên Windows, PowerShell có thể chặn `npm.ps1` (execution policy):
 dùng `npm.cmd test` hoặc gọi thẳng `node --test "tests/**/*.test.js"`. `test:e2e` cần
 Edge và native host đã cài (`host/install.ps1`); script tự SKIP kèm lý do nếu thiếu,
 và tự chạy lại ở chế độ có cửa sổ nếu headless không dựng được extension. Đổi đường dẫn
