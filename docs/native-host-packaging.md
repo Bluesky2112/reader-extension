@@ -1,6 +1,6 @@
 # Native messaging host — đóng gói & cài đặt
 
-Backend TTS cho extension Chrome MV3 **Read Aloud Lite** (`projects/reader-extension`). Quyết định kiến trúc: **phương án B — native messaging host**; nút nổi "🔊 Đọc" giữ nguyên, engine là **stack VieNeu cục bộ của người dùng**, không phải Piper WASM. Tài liệu này là thiết kế + hướng dẫn cài. Bản triển khai thực tế ở `host/` — xem **§0 “Đã triển khai”** và **§12 “Trạng thái xác minh”** cho các chỗ đã đo và các chỗ còn phải kiểm bằng E2E Edge.
+Backend TTS cho extension Chrome MV3 **Read Aloud Lite** (repo `reader-extension`; thư mục gốc chứa `manifest.json`). Quyết định kiến trúc: **phương án B — native messaging host**; nút nổi "🔊 Đọc" giữ nguyên, engine là **stack VieNeu cục bộ của người dùng**, không phải Piper WASM. Tài liệu này là thiết kế + hướng dẫn cài. Bản triển khai thực tế ở `host/` — xem **§0 “Đã triển khai”** và **§12 “Trạng thái xác minh”** cho các chỗ đã đo và các chỗ còn phải kiểm bằng E2E Edge. Máy chưa có gì: đi [`setup.md`](setup.md) §0–§4 trước (tải mã nguồn, Python/venv, model, `voices.json`).
 
 ## 0. Đã triển khai (implemented as)
 
@@ -217,7 +217,7 @@ Cùng `key` ⇒ cùng ID trong Chrome và Edge ⇒ một `allowed_origins` cho c
 {
   "name": "com.readaloudlite.host",
   "description": "Read Aloud Lite - TTS host (vieneu, chay cuc bo)",
-  "path": "C:\\Users\\Admin\\AppData\\Local\\ReadAloudLite\\host\\launcher.cmd",
+  "path": "C:\\Users\\<ten-ban>\\AppData\\Local\\ReadAloudLite\\host\\launcher.cmd",
   "type": "stdio",
   "allowed_origins": ["chrome-extension://abcdefghijklmnopabcdefghijklmnop/"]
 }
@@ -296,7 +296,7 @@ Popup: gọi `tts/voices` → host `list_voices` để render **25 `<option>`** 
 ## 7. Bố cục đóng gói
 
 ```
-projects/reader-extension/          # chính là extension (load unpacked) hoặc .crx đã ký
+reader-extension/                  # thư mục gốc repo: extension (load unpacked) hoặc .crx đã ký
   manifest.json, background.js, content.js, popup.*, offscreen.*
   lib/                               # constants.js, native.js, text.js, playback.js
   host/                              # host.py, tts_engine.py, _smoke.py,
@@ -311,7 +311,7 @@ Zip phát hành `readaloud-lite-<version>.zip` chứa nguyên cây trên. **Khô
 
 ## 8. Cài đặt (happy path)
 
-`install.ps1` **portable**: script không chứa đường dẫn máy dev nào; mọi đường dẫn được dò lúc cài (hoặc truyền qua tham số / biến môi trường) rồi **sinh** `launcher.cmd` từ kết quả. Chạy từ thư mục repo extension:
+`install.ps1` **portable**: script không chứa đường dẫn máy dev nào; mọi đường dẫn được dò lúc cài (hoặc truyền qua tham số / biến môi trường) rồi **sinh** `launcher.cmd` từ kết quả. Chạy từ thư mục gốc repo extension (nơi có `manifest.json`). Trình tự cài từ máy trống (tải Python 3.11, packages, model Hugging Face, tạo `voices.json`): [`setup.md`](setup.md).
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\host\install.ps1           # tự dò rồi cài
@@ -342,7 +342,7 @@ install.ps1 làm: dò 3 đường dẫn → copy `host.py`/`tts_engine.py`/`requ
    & $py "$env:LOCALAPPDATA\ReadAloudLite\host\host.py"
    ```
    gõ `{"type":"ping","request_id":"t1"}` + Enter (Ctrl+Z Enter để EOF). Kỳ vọng một khung `pong` — ký tự lạ trong console là bình thường vì protocol là binary.
-3. `edge://extensions` hoặc `chrome://extensions` → Developer mode → **Load unpacked** → thư mục repo `projects\reader-extension` (hoặc **Reload**). Manifest + registry đã do `install.ps1` ghi; §5 chỉ để khôi phục thủ công.
+3. `edge://extensions` hoặc `chrome://extensions` → Developer mode → **Load unpacked** → thư mục gốc repo extension (nơi có `manifest.json`; hoặc **Reload**). Manifest + registry đã do `install.ps1` ghi; §5 chỉ để khôi phục thủ công.
 4. Popup: **25 giọng**, mặc định `Adam bựa`, không còn nút "Tải giọng".
 5. Bôi đen một câu → **🔊 Đọc**. Đo thật: nạp model **1,78–1,92 s** khi OS cache còn nóng, **6,2 s** ở lần đầu trên máy; khung audio đầu tiên **0,38 s** khi host đã ấm và 1,4–3,0 s nếu chính cú bấm phải trả giá nạp model; mỗi câu sau đó 0,4–0,9 s (60–90 ký tự); câu đã cache ~5 ms.
 6. **Preload bật (mặc định):** port native trong **background.js** giữ service worker + host sống và model nằm trong RAM (~600–900 MB) — đây là thứ làm cú bấm đầu tiên nhanh. Offscreen document (AudioContext) có thể bị Chrome đóng sau ~30 s không phát audio; lần bấm sau tạo lại document (vài ms) và dùng lại host/model đã ấm, không nạp lại. **Preload tắt:** background chủ động đóng offscreen và ngắt port ⇒ host thoát theo EOF (đo 64 ms) và RAM được trả lại; lần đọc kế nạp lại từ đĩa (không mạng).
@@ -384,7 +384,7 @@ install.ps1 làm: dò 3 đường dẫn → copy `host.py`/`tts_engine.py`/`requ
 ## 11. Checklist E2E thủ công
 
 - [ ] `npm.cmd run test:e2e` PASS (script tự load unpacked Edge, bôi đen, bấm Đọc, kiểm `host.log` có `speak done ... frames>0`, UI về idle, popup 25 giọng).
-- [ ] Load unpacked thư mục repo `projects\reader-extension`; `edge://extensions` không báo lỗi.
+- [ ] Load unpacked thư mục gốc repo extension (nơi có `manifest.json`); `edge://extensions` không báo lỗi.
 - [ ] Popup hiện **25 giọng**, mặc định `Adam bựa`, không có nút "Tải giọng".
 - [ ] `host.log` có dòng `host start`; `ping` trả `protocol: 1`.
 - [ ] Bôi đen đoạn văn → nút "🔊 Đọc" hiện đúng chỗ con trỏ.

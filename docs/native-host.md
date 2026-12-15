@@ -5,6 +5,8 @@ là **VieNeu v3 Turbo** chạy trong một native messaging host Python trên m�
 đầy đủ (protocol, registry, fallback, bảo mật): [`native-host-packaging.md`](native-host-packaging.md).
 Vì sao chọn kiến trúc này, kèm số đo: [`why-vieneu.md`](why-vieneu.md).
 Code host + hướng dẫn chi tiết: [`../host/README.md`](../host/README.md).
+**Máy mới chưa cài gì** (tải Python/model/voices ở đâu, cấu hình thế nào):
+[`setup.md`](setup.md).
 
 ## Kiến trúc trong 30 giây
 
@@ -17,7 +19,7 @@ content.js  →  background.js  →  offscreen.js (AudioContext + hàng đợi)
                                               │ 4-byte LE + UTF-8 JSON
                                     host/host.py  →  host/tts_engine.py
                                               │
-                          vieneu 3.8.5 + .venvs\tts (48 kHz, 25 giọng)
+                          vieneu 3.8.5 + venv cục bộ (48 kHz, 25 giọng)
 ```
 
 - Port native sống trong **service worker** (`background.js`) và giữ SW + host sống; offscreen document nhận frame
@@ -43,12 +45,16 @@ content.js  →  background.js  →  offscreen.js (AudioContext + hàng đợi)
 #    -PythonPath / $env:READALOUD_PY / venv mặc định / python trên PATH
 #    (venv riêng luôn được ưu tiên trước PATH)
 $env:PYTHONUTF8 = "1"
-$py = if ($env:READALOUD_PY) { $env:READALOUD_PY } else { (Get-Command python -CommandType Application).Source }
+$py = if ($env:READALOUD_PY) { $env:READALOUD_PY } else { "$env:LOCALAPPDATA\ReadAloudLite\venv\Scripts\python.exe" }
 & $py -c `
   "import importlib.metadata as m; print(m.version('vieneu'))"
 
+# Nếu host được cài với -PythonPath (không đặt $env:READALOUD_PY), thay $py bằng đường dẫn đó
+# hoặc đọc từ launcher đã sinh:
+#   $py = (Select-String "$env:LOCALAPPDATA\ReadAloudLite\host\launcher.cmd" -Pattern 'set "READALOUD_PY=(.+)"').Matches[0].Groups[1].Value
+
 # 2. Cài host: copy vào %LOCALAPPDATA%, ghi manifest + registry HKCU
-cd projects\reader-extension
+#    (chạy tại thư mục gốc repo, nơi có manifest.json)
 powershell -ExecutionPolicy Bypass -File .\host\install.ps1
 
 # 3. Load unpacked (hoặc Reload) thư mục extension trong edge://extensions
@@ -57,11 +63,13 @@ powershell -ExecutionPolicy Bypass -File .\host\install.ps1
 ```
 
 `install.ps1` nhận `-PythonPath`, `-ModelDir`, `-VoicesFile` nếu máy khác đường dẫn
-mặc định. Không cần quyền admin; chỉ ghi `HKCU` và `%LOCALAPPDATA%\ReadAloudLite`.
-Script copy `host.py`, `tts_engine.py`, `_smoke.py`, `requirements.txt`, `README.md`
-rồi tự sinh `launcher.cmd` kèm biến offline (`HF_HUB_OFFLINE=1`, …).
+mặc định (và `-WhatIf` để xem trước, `-Verbose` để in đường dẫn ứng viên bị loại). Không cần
+quyền admin; chỉ ghi `HKCU` và `%LOCALAPPDATA%\ReadAloudLite`. Script copy `host.py`,
+`tts_engine.py`, `_smoke.py`, `requirements.txt`, `README.md` rồi tự sinh `launcher.cmd` kèm biến
+offline (`HF_HUB_OFFLINE=1`, …).
 
-Gỡ hoàn toàn:
+Gỡ hoàn toàn (lưu ý: `uninstall.ps1` xoá cả `%LOCALAPPDATA%\ReadAloudLite`, kể cả `venv\` và
+`models\` nếu để mặc định — xem cảnh báo ở [`setup.md`](setup.md) bước 11):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\host\uninstall.ps1
@@ -84,7 +92,8 @@ Log phải có `prewarm imports ok`, `host start`, `model load ok … sr=48000` 
 ## Ghi chú vận hành
 
 - Host ghi log tại `%LOCALAPPDATA%\ReadAloudLite\host.log`; **không** ghi nội dung
-  văn bản, chỉ `request_id`, độ dài, giọng, thời gian và mã lỗi.
+  văn bản, chỉ `request_id`, độ dài, giọng, thời gian và mã lỗi. Log tự xoay vòng ở
+  2 MB → `host.log.1`.
 - Không có mạng: host đặt `HF_HOME` về thư mục model, `HF_HUB_OFFLINE=1`,
   `TRANSFORMERS_OFFLINE=1` và chỉ đọc model/voices trên đĩa.
 - Host thoát khi trình duyệt đóng stdin (EOF, đo được ~64 ms); watchdog `getppid()`
