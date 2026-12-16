@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cài đặt — Read Aloud Lite</title>
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    body {
+      max-width: 900px;
+      margin: 0 auto;
+      padding: 24px 18px 48px;
+      font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+      color: #202124;
+      background: #f8f9fa;
+    }
+    h1 { margin: 0 0 4px; font-size: 22px; }
+    .subtitle { margin: 0 0 18px; color: #5f6368; }
+    .card {
+      margin: 0 0 16px;
+      padding: 16px 18px;
+      border: 1px solid #e3e6ea;
+      border-radius: 12px;
+      background: #fff;
+    }
+    .card h2 { margin: 0 0 10px; font-size: 16px; }
+    .card h3 { margin: 14px 0 6px; font-size: 13.5px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px 18px; }
+    label.field { display: block; margin: 10px 0 5px; font-weight: 600; font-size: 12.5px; }
+    .grid label.field { margin-top: 4px; }
+    select, input[type="text"], textarea {
+      width: 100%;
+      padding: 6px 8px;
+      font: inherit;
+      border: 1px solid #dadce0;
+      border-radius: 6px;
+      background: #fff;
+      color: #202124;
+    }
+    input[type="range"] { width: 100%; }
+    textarea { resize: vertical; font: 12px/1.45 ui-monospace, Consolas, monospace; }
+    .value { font-weight: 400; color: #1a73e8; }
+    .hint { color: #5f6368; font-size: 12px; margin-top: 4px; }
+    .hint.error { color: #d93025; }
+    .hint.ok { color: #1e8e3e; }
+    .switch-row {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; padding: 7px 0; border-bottom: 1px solid #f1f3f4;
+    }
+    .switch-row:last-child { border-bottom: 0; }
+    .switch-row .label { font-weight: 600; font-size: 13px; }
+    .switch { position: relative; display: inline-block; width: 42px; height: 24px; flex: none; }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .snap { position: absolute; inset: 0; background: #ccc; border-radius: 24px; transition: .2s; cursor: pointer; }
+    .snap::before {
+      content: ""; position: absolute; width: 18px; height: 18px; left: 3px; top: 3px;
+      background: #fff; border-radius: 50%; transition: .2s;
+    }
+    input:checked + .snap { background: #1a73e8; }
+    input:checked + .snap::before { transform: translateX(18px); }
+    .status-line { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #9aa0a6; flex: none; }
+    .dot.ready { background: #1e8e3e; }
+    .dot.busy { background: #f9ab00; }
+    .dot.error { background: #d93025; }
+    .banner {
+      margin: 0 0 14px; padding: 10px 12px; border: 1px solid #f9ab00;
+      border-radius: 10px; background: #fef7e0; color: #7a4d00; font-size: 13px;
+    }
+    .banner strong { display: block; margin-bottom: 2px; }
+    .badge {
+      display: inline-block; padding: 1px 7px; border-radius: 999px;
+      font-size: 11px; font-weight: 600; background: #f1f3f4; color: #5f6368;
+    }
+    .badge.warn { background: #fce8e6; color: #a50e0e; }
+    .button-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    button {
+      font: inherit; font-size: 13px; padding: 6px 11px;
+      border: 1px solid #dadce0; border-radius: 7px;
+      background: #fff; color: #202124; cursor: pointer;
+    }
+    button:hover { background: #f1f3f4; }
+    button.primary { background: #1a73e8; border-color: #1a73e8; color: #fff; }
+    button.primary:hover { background: #1765cc; }
+    button.danger { color: #d93025; }
+    .rule-list { display: grid; gap: 8px; margin-top: 10px; }
+    .rule-empty { margin: 0; }
+    .rule-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 8px 10px; border: 1px solid #e3e6ea; border-radius: 8px; background: #fafbfc;
+    }
+    .rule-main { min-width: 0; }
+    .rule-text { font-size: 13px; overflow-wrap: anywhere; }
+    .rule-meta { display: block; margin-top: 2px; color: #5f6368; font-size: 11.5px; }
+    .rule-actions { display: flex; gap: 6px; flex: none; }
+    .rule-actions button { padding: 4px 8px; font-size: 12px; }
+    .rule-form { margin-top: 14px; padding: 12px; border: 1px dashed #dadce0; border-radius: 10px; background: #fafbfc; }
+    .inline-check { display: inline-flex; align-items: center; gap: 6px; margin: 10px 14px 0 0; font-size: 12.5px; }
+    code { font: 12px/1.4 ui-monospace, Consolas, monospace; background: #f1f3f4; padding: 1px 4px; border-radius: 4px; }
+    .file-label { display: inline-block; margin-top: 10px; font-size: 12.5px; }
+    .file-label input { margin-left: 6px; }
+    footer { color: #5f6368; font-size: 12px; text-align: center; margin-top: 18px; }
+  </style>
+</head>
+<body>
+  <h1>Cài đặt Read Aloud Lite</h1>
+  <p class="subtitle">
+    Quản lý toàn bộ giọng đọc, ngắt nghỉ, làm sạch văn bản, từ điển phát âm, cache audio,
+    trạng thái native host và xuất/nhập cấu hình JSON.
+  </p>
+
+  <div class="banner" id="hostWarning" role="alert" hidden>
+    <strong><span class="badge warn">Host cũ — cần cập nhật</span></strong>
+    <div id="hostWarningDetail"></div>
+  </div>
+
+  <section class="card" id="hostCard">
+    <h2>Native host &amp; phiên bản</h2>
+    <div class="status-line">
+      <span class="dot" id="hostDot"></span>
+      <span id="hostStatus">Đang kiểm tra host…</span>
+    </div>
+    <div class="hint" id="engineDetail"></div>
+    <div class="hint" id="hostInfo"></div>
+    <div class="hint" id="hostVersion"></div>
+  </section>
+
+  <section class="card" id="generalCard">
+    <h2>Đọc &amp; giọng đọc</h2>
+    <div class="switch-row">
+      <span class="label" id="enableLabel">Bật extension</span>
+      <label class="switch">
+        <input type="checkbox" id="enableToggle" aria-labelledby="enableLabel">
+        <span class="snap"></span>
+      </label>
+    </div>
+
+    <div class="grid">
+      <div>
+        <label class="field" for="engineSelect">Cách đọc</label>
+        <select id="engineSelect">
+          <option value="auto">Tự động - VieNeu khi host sẵn sàng, giọng máy khi chưa</option>
+          <option value="native">VieNeu (native) - luôn dùng host VieNeu v3 Turbo</option>
+          <option value="system">Giọng hệ điều hành - tức thì, không cần host</option>
+        </select>
+        <div class="hint" id="engineHint"></div>
+      </div>
+      <div>
+        <label class="field" for="voiceSelect">Giọng VieNeu</label>
+        <select id="voiceSelect"></select>
+        <div class="hint">Danh sách giọng lấy từ native host đã cài (offline).</div>
+      </div>
+      <div>
+        <label class="field" for="systemVoiceSelect">Giọng hệ điều hành (dự phòng)</label>
+        <select id="systemVoiceSelect"></select>
+        <div class="hint">Dùng khi engine là giọng hệ điều hành hoặc host chưa sẵn sàng.</div>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div>
+        <label class="field" for="rate">Tốc độ đọc: <span class="value" id="val">1.0</span>x</label>
+        <input type="range" id="rate" min="0.5" max="2" step="0.1" value="1">
+      </div>
+    </div>
+
+    <div class="switch-row">
+      <span class="label" id="preloadLabel">Nạp sẵn VieNeu khi mở trình duyệt</span>
+      <label class="switch">
+        <input type="checkbox" id="preloadToggle" aria-labelledby="preloadLabel">
+        <span class="snap"></span>
+      </label>
+    </div>
+    <div class="hint" id="preloadHint"></div>
+
+    <div class="switch-row">
+      <span class="label" id="normalizeSpeechLabel">Chuẩn hóa tiếng Việt trước khi đọc</span>
+      <label class="switch">
+        <input type="checkbox" id="normalizeSpeechToggle" aria-labelledby="normalizeSpeechLabel">
+        <span class="snap"></span>
+      </label>
+    </div>
+    <div class="hint" id="normalizeSpeechHint"></div>
+
+    <div class="switch-row">
+      <span class="label" id="cleanTextLabel">Làm sạch văn bản trước khi đọc</span>
+      <label class="switch">
+        <input type="checkbox" id="cleanTextToggle" aria-labelledby="cleanTextLabel">
+        <span class="snap"></span>
+      </label>
+    </div>
+    <div class="hint" id="cleanTextHint"></div>
+
+    <div class="switch-row">
+      <span class="label" id="cleanAbbreviationsLabel">Mở rộng viết tắt tiếng Việt</span>
+      <label class="switch">
+        <input type="checkbox" id="cleanAbbreviationsToggle" aria-labelledby="cleanAbbreviationsLabel">
+        <span class="snap"></span>
+      </label>
+    </div>
+    <div class="hint" id="cleanAbbreviationsHint"></div>
+    <div class="hint">Giao diện theo trình duyệt (chưa có tùy chọn theme/font riêng).</div>
+  </section>
+
+  <section class="card" id="pauseCard">
+    <h2>Ngắt nghỉ &amp; đọc mượt (VieNeu)</h2>
+    <div class="grid">
+      <div>
+        <label class="field" for="commaPause">Pause dấu phẩy: <span class="value" id="valComma">150</span> ms</label>
+        <input type="range" id="commaPause" min="0" max="400" step="10" value="150">
+      </div>
+      <div>
+        <label class="field" for="sentencePause">Pause kết câu: <span class="value" id="valSentence">420</span> ms</label>
+        <input type="range" id="sentencePause" min="200" max="800" step="10" value="420">
+      </div>
+      <div>
+        <label class="field" for="newlinePause">Pause xuống dòng: <span class="value" id="valNewline">600</span> ms</label>
+        <input type="range" id="newlinePause" min="200" max="1000" step="10" value="600">
+      </div>
+    </div>
+    <div class="switch-row">
+      <span class="label" id="smoothCommaLabel">Đọc mượt (gộp mệnh đề ngắn)</span>
+      <label class="switch">
+        <input type="checkbox" id="smoothCommaToggle" aria-labelledby="smoothCommaLabel">
+        <span class="snap"></span>
+      </label>
+    </div>
+    <div class="hint" id="smoothCommaHint"></div>
+    <div class="hint">
+      Chỉ áp dụng cho giọng VieNeu (native); giọng hệ điều hành không hỗ trợ pause tùy chỉnh.
+      Thay đổi có hiệu lực từ lần đọc kế tiếp.
+    </div>
+  </section>
+
+  <section class="card" id="dictionaryCard">
+    <h2>Từ điển phát âm</h2>
+    <div class="hint">
+      Thêm/sửa/xóa rule thay thế trước khi chuẩn hóa built-in. Rule mặc định là literal,
+      whole-word, không phân biệt hoa thường; có thể chọn regex nếu cần.
+    </div>
+    <div class="rule-list" id="dictionaryList"></div>
+
+    <div class="rule-form" id="dictionaryForm">
+      <div class="grid">
+        <div>
+          <label class="field" for="dictionaryFind">Tìm (find)</label>
+          <input type="text" id="dictionaryFind" maxlength="80" spellcheck="false" autocomplete="off">
+        </div>
+        <div>
+          <label class="field" for="dictionaryReplace">Thay bằng (replace)</label>
+          <input type="text" id="dictionaryReplace" maxlength="200" spellcheck="false" autocomplete="off">
+        </div>
+      </div>
+      <label class="field" for="dictionaryMode">Kiểu rule</label>
+      <select id="dictionaryMode">
+        <option value="literal">Literal (khớp chuỗi)</option>
+        <option value="regex">Regex (biểu thức chính quy)</option>
+      </select>
+      <label class="inline-check">
+        <input type="checkbox" id="dictionaryWholeWord" checked>
+        Whole-word (chỉ khớp trọn từ)
+      </label>
+      <label class="inline-check">
+        <input type="checkbox" id="dictionaryCaseSensitive">
+        Phân biệt hoa thường
+      </label>
+      <div class="button-row">
+        <button type="button" id="dictionarySaveRule" class="primary">Thêm rule</button>
+        <button type="button" id="dictionaryCancelEdit" hidden>Hủy sửa</button>
+        <button type="button" id="dictionaryReset" class="danger">Khôi phục mặc định</button>
+      </div>
+      <div class="hint" id="dictionaryStatus" role="status"></div>
+    </div>
+  </section>
+
+  <section class="card" id="importExportCard">
+    <h2>Xuất / nhập cấu hình JSON</h2>
+    <div class="hint">
+      JSON có schema <code>read-aloud-lite/settings</code> và phiên bản <code>1</code>; chỉ các khóa cấu hình
+      đã biết được chấp nhận. Khi nhập, khóa thiếu sẽ lấy mặc định, khóa lạ hoặc dữ liệu sai kiểu bị từ chối.
+    </div>
+    <label class="field" for="settingsJson">JSON cấu hình (copy-paste hoặc tải tệp)</label>
+    <textarea id="settingsJson" rows="10" spellcheck="false" aria-label="JSON cấu hình"></textarea>
+    <div class="button-row">
+      <button type="button" id="exportSettingsButton" class="primary">Xuất JSON &amp; tải tệp</button>
+      <button type="button" id="copySettingsButton">Sao chép JSON</button>
+      <button type="button" id="importSettingsButton">Nhập từ JSON</button>
+      <button type="button" id="resetSettingsButton" class="danger">Khôi phục mặc định</button>
+    </div>
+    <label class="file-label">
+      Chọn tệp JSON để nhập:
+      <input type="file" id="importSettingsFile" accept="application/json,.json">
+    </label>
+    <div class="hint" id="importExportStatus" role="status"></div>
+  </section>
+
+  <section class="card" id="audioCacheCard">
+    <h2>Cache audio (VieNeu)</h2>
+    <div class="hint" id="cacheSize" role="status">Đang kiểm tra cache…</div>
+    <div class="button-row">
+      <button type="button" id="refreshCacheButton">Làm mới</button>
+      <button type="button" id="clearAudioCache" class="danger">Xóa cache audio</button>
+    </div>
+    <div class="hint" id="cacheStatus" role="status"></div>
+    <div class="hint">
+      PCM đã tổng hợp được lưu theo hash trong %LOCALAPPDATA%\ReadAloudLite\cache để đọc lại nhanh hơn;
+      tên tệp là hash, không chứa văn bản. Xóa cache chỉ xóa tệp cache của host, không đụng model/giọng/cài đặt.
+    </div>
+  </section>
+
+  <footer>
+    Read Aloud Lite — cấu hình được đồng bộ qua chrome.storage.sync giữa popup, trang Cài đặt và engine đọc.
+  </footer>
+
+  <script type="module" src="options.js"></script>
+</body>
+</html>

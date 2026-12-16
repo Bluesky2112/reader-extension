@@ -34,6 +34,7 @@ import { PlaybackController, PLAYBACK_STATES, SpeechPlayer, SystemSpeaker } from
 import { chunkForSpeech } from './lib/text.js';
 import { cleanText } from './lib/clean-text.js';
 import { prepareSpeechText } from './lib/speech-rules.js';
+import { settingsFromStorage } from './lib/settings.js';
 import { PROTOCOL, normaliseVoices } from './lib/native.js';
 import { WAV_MIME, base64ToBytes } from './lib/wav.js';
 
@@ -188,7 +189,9 @@ function commitExportBlob(message, store = exportBlobs) {
 // the service worker - the settings owner - attaches a `settings` snapshot to
 // every message that needs one.
 function settingsFrom(message) {
-  return { ...DEFAULTS, ...(message?.settings || {}) };
+  // Normalise the worker's snapshot through the same settings contract as the
+  // options page/background (legacy values, defaults, clamped ranges).
+  return settingsFromStorage(message?.settings || {});
 }
 
 const newId = () => (globalThis.crypto?.randomUUID?.() || `r${Date.now()}${Math.random()}`);

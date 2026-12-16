@@ -515,6 +515,8 @@ content.js              UI trong trang: nút Đọc/Dừng, toast, watchdog. Kh�
 background.js           Service worker: chủ sở hữu settings, port native (connectNative), tạo offscreen, router tin nhắn.
 offscreen.html/.js      AudioContext + hàng đợi phát + fallback giọng OS; nhận frame host qua runtime message.
 lib/constants.js        Kiểu dữ liệu/giá trị mặc định dùng chung (MSG, DEFAULTS, ENGINES…).
+lib/settings.js         Hợp đồng settings dùng chung: danh sách khóa whitelist, validate/import/export JSON có version, reset defaults và migration settings cũ (thuần JS, test được bằng Node).
+options.html/.js        Trang Cài đặt đầy đủ: engine/voice/rate/preload/system voice, từ điển phát âm (thêm/sửa/xóa/reset), pause/smooth, clean text, cache, trạng thái host/version, xuất/nhập/reset JSON.
 lib/native.js           Hằng số + tiện ích native messaging (thuần JS, test được bằng Node).
 lib/text.js             Cắt câu/mệnh đề cho fallback giọng OS (có kiểm thử).
 lib/playback.js         Hàng đợi phát gapless, hỗ trợ playbackRate (có kiểm thử).
@@ -559,6 +561,41 @@ dùng `npm.cmd test` hoặc gọi thẳng `node --test "tests/**/*.test.js"`. `t
 Edge và native host đã cài (`host/install.ps1`); script tự SKIP kèm lý do nếu thiếu,
 và tự chạy lại ở chế độ có cửa sổ nếu headless không dựng được extension. Đổi đường dẫn
 Edge bằng `EDGE_BIN=...`, ép có cửa sổ bằng `E2E_HEADED=1`.
+
+## Options page, import/export cấu hình & nghe thử nhanh (TEXT2SPEAK-20)
+
+- **Trang Cài đặt (`options.html` + `options.js`)**: mở từ link **Mở cài đặt** trong popup
+  (`chrome.runtime.openOptionsPage()`) hoặc `chrome://extensions` → Chi tiết → Tùy chọn
+  (`manifest.json` khai báo `options_ui.page = "options.html"`, `open_in_tab: true`). Trang quản lý
+  tập trung mọi settings đang lưu trong `chrome.storage.sync`: bật/tắt extension, engine
+  (`auto`/`native`/`system`), giọng VieNeu, giọng hệ điều hành dự phòng, tốc độ 0.5–2.0x, preload,
+  chuẩn hóa tiếng Việt, làm sạch văn bản + mở rộng viết tắt, 3 khoảng pause (phẩy/kết câu/xuống dòng)
+  và đọc mượt, từ điển phát âm (**thêm/sửa/xóa/khôi phục mặc định**), cache audio (xem dung lượng/làm
+  mới/xóa) và trạng thái native host/version (cảnh báo **Host cũ — cần cập nhật**).
+- **Popup gọn**: giữ các điều khiển chính (bật/tắt, engine, giọng, trạng thái phát, đọc trang, nghe
+  thử nhanh, preload, tốc độ), gom phần nâng cao vào mục `<details>` gập được, và có link **Mở cài đặt**.
+- **Import/Export settings JSON (`lib/settings.js`)**: schema có version
+  `read-aloud-lite/settings` + `version: 1` (`SETTINGS_SCHEMA_VERSION = 1`). `serializeSettingsExport()`
+  tạo JSON đầy đủ; `exportSettingsToFile()` điền textarea và tải tệp
+  `read-aloud-lite-settings.json`; `copySettingsToClipboard()` sao chép JSON; người dùng có thể dán JSON
+  vào textarea hoặc chọn tệp `.json` để nhập. `importSettings()` / `parseSettingsImport()` validate
+  chặt: chỉ chấp nhận các khóa whitelist trong `lib/settings.js` (union `DEFAULTS` + `PAUSE_DEFAULTS`),
+  đúng kiểu/độ dài/ngưỡng (rate, pause ms, voiceId, systemVoiceName), từ điển phải là mảng rule hợp lệ
+  (`find`/`replace`/`mode`/`wholeWord`/`caseSensitive`, không khóa lạ, regex hợp lệ, không vòng lặp,
+  trong giới hạn `DICTIONARY_LIMITS`), từ chối khóa lạ ở cấp ngoài cùng hoặc trong `settings`, sai
+  schema/version, JSON lỗi hoặc quá 64 KB. Khóa thiếu khi nhập được merge với defaults
+  (`resetSettings()`/`settingsDefaults()`); dữ liệu xấu bị từ chối rõ ràng và không ghi gì vào storage.
+  **Round-trip** export → import giữ nguyên cấu hình.
+- **Migration settings cũ**: `migrateStoredSettings()` (gọi từ `migrateSettings()` trong `background.js`
+  lúc cài/khởi động) đưa `engine: 'neural'` → `native`, giọng Piper cũ → giọng VieNeu mặc định, bỏ
+  dictionary hỏng, clamp rate/pause và chuẩn hóa boolean; `settingsFromStorage()` đọc an toàn mọi giá
+  trị cũ. Mọi thành phần dùng đúng cùng bộ khóa `chrome.storage.sync` (`DEFAULTS` + `PAUSE_DEFAULTS`):
+  popup, options, background và offscreen (nhận settings snapshot qua message).
+- **Nghe thử nhanh trong popup**: ô **Dán text để nghe thử** + nút **Nghe thử** / **Dừng** gửi
+  `MSG.SPEAK` / `MSG.STOP` qua đúng pipeline hiện tại (background đính settings hiện tại, offscreen
+  làm sạch văn bản → từ điển → chuẩn hóa → engine `auto`/`native`/`system`), không cần bôi đen tab và
+  không ghi đè settings. Trạng thái nút/ thông báo được điều khiển bởi
+  `createQuickTestController()` theo event `playback`/`stopped`/`ended`/`error`.
 
 ## Lịch sử engine
 
