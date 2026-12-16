@@ -50,6 +50,12 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
 - **Dự phòng giọng hệ điều hành**: host chưa cài, `MODEL_MISSING`/`VOICES_MISSING`/
   `LICENSE_REFUSED`, host chết giữa câu, hoặc nạp model quá lâu ⇒ đọc bằng `speechSynthesis`,
   có toast nêu lý do; watchdog 35 s không để UI treo.
+- **Đọc toàn trang, highlight & nhớ vị trí theo URL**: popup thêm **Đọc trang này** — trích
+  nội dung chính (bỏ menu/chân trang/quảng cáo/script), highlight đoạn đang đọc bằng CSS Custom
+  Highlight API (fallback overlay fixed không phá layout), tự cuộn nhẹ theo và lưu vị trí theo
+  URL trong `chrome.storage.local` để lần sau **Tiếp tục đọc từ đoạn đã dừng** hoặc **Đọc từ
+  đầu**. Xem mục
+  [Đọc toàn trang, highlight & nhớ vị trí theo URL](#đọc-toàn-trang-highlight--nhớ-vị-trí-theo-url-text2speak-15).
 - **Đọc nhanh bằng chuột phải / phím tắt / clipboard**: menu chuột phải 4 mục và phím tắt
   toàn cục `Alt+Shift+R` (đọc đoạn đang chọn), `Alt+Shift+P` (tạm dừng/tiếp tục),
   `Alt+Shift+S` (dừng đọc); đọc nội dung clipboard qua quyền `clipboardRead`. Xem mục
@@ -203,6 +209,71 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
   tự được cắt như vùng chọn thường và có toast báo.
 - **Không hồi quy**: nút nổi khi bôi đen, thanh Tạm dừng/Dừng, `Esc` và các flow selection cũ
   giữ nguyên; menu/shortcut chỉ gọi lại `startReading()` và các message phát đã có.
+
+## Đọc toàn trang, highlight & nhớ vị trí theo URL (TEXT2SPEAK-15)
+
+- **Popup → card *Đọc toàn trang*** (`popup.html` / `popup.js`):
+  - **Đọc trang này** (`#readPageButton`) gửi command `read-page` (mode `start`) tới content
+    script của tab đang mở — chỉ frame 0 (`frameId: 0`), iframe bỏ qua — để trích nội dung chính
+    và đọc từ đầu.
+  - **Tiếp tục đọc từ đoạn đã dừng** (`#resumePageButton`, mode `resume`) chỉ hiện khi URL hiện
+    tại đã có vị trí lưu trong `chrome.storage.local`; kèm **Đọc từ đầu**
+    (`#restartPageButton`) và **Xóa vị trí đã lưu** (`#clearPagePositionButton`).
+  - Trang không phải `http:`/`https:` (chrome://, edge://, trang nội bộ) ⇒ nút đọc bị tắt kèm
+    giải thích; tab chưa có content script/chưa tải xong ⇒ hint lỗi rõ ràng. Popup tự cập nhật
+    lại khi storage `local` đổi (`readingPositions`).
+- **Trích nội dung chính** (DOM walk trong `content.js` không sửa DOM trang; heuristic thuần
+  trong `lib/article.js` để test):
+  - Bỏ qua thẻ nhiễu `nav`, `aside`, `footer`, `script`, `style`, `noscript`, `template`,
+    `iframe`, `svg`, `canvas`, `form`, `button`, `select`, `textarea`, `input`, `dialog`,
+    `menu`; bỏ role `navigation`/`complementary`/`contentinfo`/`banner`/`search`/...; bỏ phần
+    tử `hidden`, `aria-hidden="true"`, `display:none`/`visibility:hidden` và id/class giống
+    quảng cáo/chia sẻ/bình luận/sidebar/newsletter (`ad`, `ads`, `advert`, `sponsor`, `promo`,
+    `banner`, `social`, `share`, `related`, `comments`, `sidebar`, `cookie`, `popup`, ...).
+  - Heuristic chọn gốc nội dung: quét `article`, `main`, `[role="main"]`,
+    `[itemprop="articleBody"]` và khối có class/id chứa `article`/`content`/`post`/`entry`/
+    `markdown`/`prose`...; chấm điểm `scoreCandidate()` = `textLength - 2×linkTextLength +
+    20×paragraphCount` + bonus tag `article` 300 / `main` 250 / `articleBody` 200; bỏ qua ứng
+    viên dưới 80 ký tự; không có ứng viên nào thì fallback `body`.
+  - Các khối block lá (đoạn, tiêu đề, mục danh sách, ...) trở thành từng **đoạn đọc**; tổng
+    nội dung giới hạn an toàn **20 000 ký tự** và tối đa **500 đoạn** (cùng mức `MAX_TEXT_LENGTH`
+    20 000 của selection mode), cắt ở ranh giới từ và có toast báo nếu trang dài hơn.
+  - Trang rỗng sau khi bỏ nhiễu ⇒ toast *"Không tìm thấy nội dung chính để đọc - hãy bôi đen đoạn văn bản rồi bấm Đọc."*, không gọi engine.
+- **Dùng chung pipeline speak/pause/resume/stop**: mỗi đoạn trích được gửi bằng đúng message
+  `tts/speak` hiện có, nối tiếp khi offscreen phát event `ended`; vì vậy `tts/pause`,
+  `tts/resume`, `tts/stop` (thanh nổi, `Esc`, phím tắt, menu chuột phải, popup) giữ nguyên hành
+  vi. Hết đoạn cuối ⇒ dọn highlight và xoá vị trí đã lưu của URL.
+- **Highlight đoạn đang đọc + auto-scroll**:
+  - Ưu tiên **CSS Custom Highlight API**: `CSS.highlights.set('read-aloud-current', new
+    Highlight(range))` kèm `<style>` tiêm một lần `::highlight(read-aloud-current)` (nền xanh
+    nhạt); không thêm node vào nội dung trang.
+  - Fallback khi API thiếu hoặc ném lỗi: overlay `#fb-reader-highlight-overlay` với các rect
+    `position: fixed; pointer-events: none` (không đổi DOM nội dung/layout), cập nhật khi
+    scroll/resize và xoá sạch khi clear.
+  - Auto-scroll nhẹ: chỉ cuộn `scrollIntoView({ block: 'center', behavior: 'smooth' })` (hoặc
+    `scrollTo`) khi đoạn hiện tại không nằm trọn trong vùng viewport an toàn
+    (`shouldScrollIntoView`, margin 8%).
+  - Dọn highlight khi stop/ended/error/teardown; **đọc selection thường không highlight**
+    (`startReading()` gọi `endPageSession()` trước khi đọc).
+- **Nhớ vị trí theo URL** (`chrome.storage.local`, key `readingPositions` — map
+  `url -> { index, offset, anchor, updatedAt }`, giữ tối đa 100 URL mới nhất):
+  - `normalizePageUrl()` chỉ nhận `http:`/`https:`, bỏ `#hash`, giữ query; URL khác
+    (chrome://, file://) không lưu/không resume.
+  - Lưu `index` (đoạn 0-based), `offset` (ký tự bắt đầu đoạn trong text trang), `anchor` (tối đa
+    60 ký tự đầu đã chuẩn hoá) và `updatedAt`; **không lưu toàn bộ nội dung trang**. Mỗi lần
+    bắt đầu một đoạn, vị trí được ghi lại; nếu URL hiện tại khác URL lúc bắt đầu (SPA điều
+    hướng) thì bỏ qua việc ghi.
+  - Resume dùng `resolveResumeIndex()`: so khớp anchor trước (nội dung dịch chuyển vẫn tìm đúng
+    đoạn), rồi mới dùng `index`; anchor không còn khớp (nội dung đổi/rỗng) ⇒ đọc từ đầu. Đọc
+    hết trang ⇒ xoá bản lưu của URL. Dừng giữa chừng/lỗi ⇒ giữ vị trí đoạn hiện tại để *Tiếp
+    tục đọc từ đoạn đã dừng*.
+  - *Xóa vị trí đã lưu* trong popup xoá entry của URL hiện tại (ghi thẳng
+    `chrome.storage.local` bằng helper `lib/article.js`).
+- **Kiểm thử**: `tests/article.test.js` phủ `lib/article.js` (nhiễu/chấm điểm, anchor/offset,
+  storage/prune/resume, `supportsCssHighlights`, `shouldScrollIntoView`), block helper trích
+  từ `content.js` chạy trên DOM giả (extraction bỏ nav/aside/footer/script/quảng cáo, fallback
+  `body`, trang rỗng, cắt 20 000 ký tự, CSS Highlight + fallback overlay + clear, auto-scroll),
+  parity `content.js` ↔ `lib/article.js`, và static pins popup/README.
 
 ## Cài đặt
 
