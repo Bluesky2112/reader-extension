@@ -14,12 +14,15 @@ const preloadToggle = $('preloadToggle');
 const preloadHint = $('preloadHint');
 const rateSlider = $('rate');
 const rateLabel = $('val');
+const playbackDot = $('playbackDot');
+const playbackStatus = $('playbackStatus');
 const hostInfo = $('hostInfo');
 const docsLink = $('docsLink');
 
 let settings = { ...DEFAULTS };
 let voiceCatalogue = { voices: [], defaultVoice: DEFAULT_VOICE_ID };
 let hostState = { available: true, state: 'connecting', modelLoaded: false, lastError: '' };
+let playback = { state: 'idle', engine: null };
 
 const send = (payload) => chrome.runtime.sendMessage({ target: TARGET.BACKGROUND, ...payload });
 
@@ -137,6 +140,32 @@ async function refreshVoices() {
   }
 }
 
+function renderPlayback() {
+  if (!playbackDot || !playbackStatus) return;
+  const active = playback.state === 'playing' || playback.state === 'paused';
+  if (!active) {
+    playbackDot.className = 'dot';
+    playbackStatus.textContent = 'Chưa đọc';
+    return;
+  }
+  if (playback.state === 'paused') {
+    playbackDot.className = 'dot busy';
+    playbackStatus.textContent = 'Tạm dừng';
+    return;
+  }
+  playbackDot.className = 'dot ready';
+  playbackStatus.textContent =
+    playback.engine === 'native' ? 'Đang đọc (VieNeu)' : 'Đang đọc (giọng hệ điều hành)';
+}
+
+function setPlayback(state, engine) {
+  playback = {
+    state: state === 'playing' || state === 'paused' ? state : 'idle',
+    engine: state === 'idle' ? null : engine || playback.engine || null,
+  };
+  renderPlayback();
+}
+
 async function refreshStatus() {
   try {
     const response = await send({ type: MSG.STATUS });
@@ -147,6 +176,11 @@ async function refreshStatus() {
         modelLoaded: Boolean(response.native?.modelLoaded),
         lastError: response.host?.lastError || '',
       };
+      if (response.active) {
+        setPlayback(response.active.state || 'playing', response.active.engine || response.engine);
+      } else {
+        setPlayback('idle');
+      }
     }
   } catch {
     // keep the last known state
@@ -179,6 +213,7 @@ function warmUp() {
   renderPreloadHint();
   updateEngineHint();
   renderEngine();
+  renderPlayback();
 
   await Promise.all([refreshVoices(), refreshStatus()]);
   warmUp();
@@ -231,8 +266,52 @@ try {
   // ignore
 }
 
+// Keep the popup controls (especially the rate slider) in sync when settings
+// are changed from another popup window or while a read is active.
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'sync') return;
+  if (changes.isEnabled) enableToggle.checked = changes.isEnabled.newValue !== false;
+  if (changes.engine) {
+    engineSelect.value = changes.engine.newValue || DEFAULTS.engine;
+    updateEngineHint();
+    renderEngine();
+  }
+  if (changes.preload) {
+    preloadToggle.checked = changes.preload.newValue !== false;
+    renderPreloadHint();
+  }
+  if (changes.rate) {
+    const rate = clampRate(changes.rate.newValue);
+    settings.rate = rate;
+    rateSlider.value = rate;
+    rateLabel.textContent = Number(rate).toFixed(1);
+  }
+  if (changes.voiceId) {
+    settings.voiceId = changes.voiceId.newValue || DEFAULT_VOICE_ID;
+    populateVoices(settings.voiceId);
+  }
+  if (changes.systemVoiceName) {
+    settings.systemVoiceName = changes.systemVoiceName.newValue || '';
+    systemVoiceSelect.value = settings.systemVoiceName;
+  }
+});
+
 chrome.runtime.onMessage.addListener((message) => {
   if (!message || message.target !== TARGET.UI) return;
+
+  if (message.type === 'playback') {
+    if (message.state === 'playing' || message.state === 'paused') {
+      setPlayback(message.state, message.engine);
+    } else {
+      setPlayback('idle');
+    }
+    return;
+  }
+
+  if (message.type === 'stopped' || message.type === 'ended' || message.type === 'error') {
+    setPlayback('idle');
+    return;
+  }
 
   if (message.type === 'host') {
     hostState = {

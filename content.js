@@ -7,6 +7,8 @@
   // messages.
 
   const READ_BTN_ID = 'fb-reader-btn';
+  const CONTROLS_ID = 'fb-reader-controls';
+  const PAUSE_BTN_ID = 'fb-reader-pause';
   const STOP_BTN_ID = 'fb-reader-stop';
   const TOAST_ID = 'fb-reader-toast';
   // Keep in sync with MAX_TEXT_LENGTH in lib/constants.js (the exported source of
@@ -27,11 +29,15 @@
   }
 
   let readButton = null;
+  let controlsBar = null;
+  let pauseButton = null;
   let stopButton = null;
   let toastElement = null;
   let toastTimer = 0;
   let repinTimer = 0;
   let speaking = false;
+  // 'idle' | 'playing' | 'paused' - mirrors the offscreen playback state.
+  let playbackState = 'idle';
   // Settings are cached at load and kept in sync, so the `mouseup` hot path needs
   // no storage round trip.
   let enabled = true;
@@ -78,7 +84,8 @@
   }
 
   const isOwnElement = (element) =>
-    element instanceof Element && [READ_BTN_ID, STOP_BTN_ID, TOAST_ID].includes(element.id);
+    element instanceof Element &&
+    [READ_BTN_ID, CONTROLS_ID, PAUSE_BTN_ID, STOP_BTN_ID, TOAST_ID].includes(element.id);
 
   // Cut on a word boundary so the last spoken word is still a word. Only the
   // truncation *fact* is recorded here: a `keyup` selection check must not toast,
@@ -178,38 +185,64 @@
     readButton = button;
   }
 
-  function showStopButton() {
-    if (!stopButton) {
-      stopButton = document.createElement('button');
-      stopButton.id = STOP_BTN_ID;
-      stopButton.textContent = '⏹ Dừng đọc';
-      stopButton.style.cssText = `
-        position: fixed !important; bottom: 20px !important; right: 20px !important;
-        z-index: 2147483647 !important; display: block !important;
-        padding: 8px 14px !important; background: #d93025 !important; color: #fff !important;
-        border: none !important; border-radius: 6px !important; cursor: pointer !important;
-        font: bold 14px/1.3 system-ui, sans-serif !important;
-        box-shadow: 0 4px 12px rgba(0,0,0,0.3) !important;
-      `;
-      stopButton.addEventListener('click', (event) => {
-        event.stopPropagation();
-        stopReading();
-      });
-    }
-    if (!stopButton.parentNode) document.documentElement.appendChild(stopButton);
+  function makeControlButton(id, label, background, onClick) {
+    const button = document.createElement('button');
+    button.id = id;
+    button.textContent = label;
+    button.style.cssText = `
+      position: static !important; display: block !important;
+      padding: 8px 14px !important; background: ${background} !important; color: #fff !important;
+      border: none !important; border-radius: 6px !important; cursor: pointer !important;
+      font: bold 14px/1.3 system-ui, sans-serif !important;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.3) !important;
+    `;
+    // Keep the page selection alive when the user clicks the floating bar.
+    button.addEventListener('mousedown', (event) => event.preventDefault());
+    button.addEventListener('click', (event) => {
+      event.stopPropagation();
+      event.preventDefault();
+      onClick();
+    });
+    return button;
   }
 
-  function hideStopButton() {
-    stopButton = removeButton(stopButton);
+  function showControls() {
+    if (!controlsBar) {
+      controlsBar = document.createElement('div');
+      controlsBar.id = CONTROLS_ID;
+      controlsBar.style.cssText = `
+        position: fixed !important; bottom: 20px !important; right: 20px !important;
+        z-index: 2147483647 !important; display: flex !important; gap: 8px !important;
+        align-items: center !important;
+      `;
+      controlsBar.addEventListener('mousedown', (event) => event.preventDefault());
+      controlsBar.addEventListener('click', (event) => event.stopPropagation());
+      pauseButton = makeControlButton(PAUSE_BTN_ID, '⏸ Tạm dừng', '#1a73e8', togglePause);
+      stopButton = makeControlButton(STOP_BTN_ID, '⏹ Dừng', '#d93025', stopReading);
+      controlsBar.appendChild(pauseButton);
+      controlsBar.appendChild(stopButton);
+    }
+    if (pauseButton) pauseButton.textContent = playbackState === 'paused' ? '▶ Tiếp tục' : '⏸ Tạm dừng';
+    if (!controlsBar.parentNode) document.documentElement.appendChild(controlsBar);
+  }
+
+  function hideControls() {
+    if (controlsBar?.parentNode) controlsBar.remove();
+    controlsBar = null;
+    pauseButton = null;
+    stopButton = null;
   }
 
   // SPA pages may wipe injected nodes. A light interval - only while speaking -
-  // re-attaches the stop button instead of observing the whole document.
+  // re-attaches the floating controls instead of observing the whole document.
   function startRepinLoop() {
     stopRepinLoop();
     repinTimer = setInterval(() => {
       if (!speaking) return;
-      if (!document.getElementById(STOP_BTN_ID)) showStopButton();
+      if (!document.getElementById(CONTROLS_ID) || !document.getElementById(STOP_BTN_ID)) {
+        hideControls();
+        showControls();
+      }
     }, 1500);
   }
 
@@ -234,10 +267,11 @@
   let watchdogTimer = 0;
 
   // A dead engine (host crash, stalled model load) would otherwise leave the
-  // stop button up forever with no audio.
+  // stop button up forever with no audio. Paused reads are not watched: the
+  // user deliberately stopped the clock.
   function armWatchdog() {
     clearWatchdog();
-    if (!speaking) return;
+    if (!speaking || playbackState === 'paused') return;
     watchdogTimer = setTimeout(() => {
       watchdogTimer = 0;
       if (!speaking) return;
@@ -257,13 +291,44 @@
     }
   }
 
+  function applyPlaybackState(next) {
+    playbackState = next === 'paused' ? 'paused' : next === 'playing' ? 'playing' : 'idle';
+    if (pauseButton) pauseButton.textContent = playbackState === 'paused' ? '▶ Tiếp tục' : '⏸ Tạm dừng';
+    if (!speaking) return;
+    if (playbackState === 'paused') clearWatchdog();
+    else if (playbackState === 'playing') armWatchdog();
+  }
+
+  function togglePause() {
+    if (!speaking) return;
+    // Literal message types: content scripts are not ES modules and cannot
+    // import lib/constants.js ('tts/pause' / 'tts/resume' there).
+    const type = playbackState === 'paused' ? 'tts/resume' : 'tts/pause';
+    chrome.runtime
+      .sendMessage({ target: 'background', type })
+      .then((response) => {
+        if (!speaking) return;
+        if (response?.ok === false) {
+          showToast(response.error || 'Không đổi được trạng thái phát.', 4000);
+          return;
+        }
+        if (response?.state === 'paused' || response?.state === 'playing') {
+          applyPlaybackState(response.state);
+        }
+      })
+      .catch((error) => {
+        showToast(`Không đổi được trạng thái phát: ${error?.message || error}`, 4000);
+      });
+  }
+
   function startReading(text) {
     // selectedText() already cut the text; tell the user now that a read starts.
     if (lastSelectionTruncated) {
       showToast(`Đoạn chọn dài hơn ${MAX_TEXT_LENGTH.toLocaleString('vi-VN')} ký tự - chỉ đọc phần đầu.`, 5000);
     }
     speaking = true;
-    showStopButton();
+    applyPlaybackState('playing');
+    showControls();
     startRepinLoop();
     armWatchdog();
 
@@ -284,16 +349,18 @@
 
   function stopReading() {
     speaking = false;
+    playbackState = 'idle';
     clearWatchdog();
-    hideStopButton();
+    hideControls();
     stopRepinLoop();
     chrome.runtime.sendMessage({ target: 'background', type: 'tts/stop' }).catch(() => {});
   }
 
   function finishSpeaking() {
     speaking = false;
+    playbackState = 'idle';
     clearWatchdog();
-    hideStopButton();
+    hideControls();
     stopRepinLoop();
     dismissToast();
   }
@@ -347,6 +414,14 @@
   const onRuntimeMessage = (message) => {
     if (!message || message.target !== 'ui') return;
 
+    // A paused read is not waiting on the engine: no watchdog while paused.
+    if (message.type === 'playback') {
+      if (message.state === 'paused' || message.state === 'playing') {
+        applyPlaybackState(message.state);
+      }
+      return;
+    }
+
     // Any engine event proves the pipeline is alive: restart the watchdog.
     if (
       message.type === 'alive' ||
@@ -359,7 +434,7 @@
       message.type === 'warning' ||
       message.type === 'stopped'
     ) {
-      if (speaking) armWatchdog();
+      if (speaking && playbackState !== 'paused') armWatchdog();
     }
 
     switch (message.type) {
@@ -418,8 +493,9 @@
     stopRepinLoop();
     dismissToast();
     dismissReadButton();
-    hideStopButton();
+    hideControls();
     speaking = false;
+    playbackState = 'idle';
     if (globalThis.__readAloudLite?.teardown === teardown) globalThis.__readAloudLite = null;
   }
 

@@ -71,6 +71,10 @@
       <span class="dot" id="engineDot"></span>
       <span id="engineStatus">Đang kiểm tra bộ đọc…</span>
     </div>
+    <div class="status-line" style="margin-top: 6px">
+      <span class="dot" id="playbackDot"></span>
+      <span id="playbackStatus">Chưa đọc</span>
+    </div>
     <div class="hint" id="engineDetail"></div>
   </div>
 
@@ -88,6 +92,7 @@
 
   <label class="field" for="rate">Tốc độ đọc: <span class="value" id="val">1.0</span>x</label>
   <input type="range" id="rate" min="0.5" max="2" step="0.1" value="1">
+  <div class="hint">Đổi tốc độ/giọng khi đang đọc có hiệu lực từ câu kế tiếp.</div>
 
   <footer>
     <div class="row">

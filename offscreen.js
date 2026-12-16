@@ -19,12 +19,13 @@ import {
   DEFAULT_LANG,
   DEFAULTS,
   MSG,
+  PLAYBACK_MSG,
   TARGET,
   clampRate,
   engineOrDefault,
   voiceOrDefault,
 } from './lib/constants.js';
-import { SpeechPlayer } from './lib/playback.js';
+import { PlaybackController, PLAYBACK_STATES, SpeechPlayer, SystemSpeaker } from './lib/playback.js';
 import { chunkForSpeech } from './lib/text.js';
 import { PROTOCOL, normaliseVoices } from './lib/native.js';
 
@@ -56,6 +57,35 @@ let audioContext = null;
 let player = null;
 let keepAlive = null;
 let aliveTimer = null;
+
+// Engine-agnostic pause/resume state. Native freezes/resumes the AudioContext
+// (queue and audio clock in place); the OS voice freezes/resumes speechSynthesis.
+const playback = new PlaybackController({
+  suspendAudio: async () => {
+    if (player) await player.pause();
+    else await suspendPlaybackContext();
+  },
+  resumeAudio: async () => {
+    if (player) await player.resume();
+    else await resumePlaybackContext();
+  },
+  pauseSpeech: () => {
+    state.active?.speaker?.pause?.();
+  },
+  resumeSpeech: () => {
+    state.active?.speaker?.resume?.();
+  },
+});
+
+function emitPlayback(active = state.active) {
+  if (!active) return;
+  emit('playback', {
+    ...playback.snapshot(),
+    engine: playback.engine || active.engine,
+    id: active.id,
+    tabId: active.tabId,
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Messaging helpers
@@ -289,6 +319,8 @@ function onHostDone(message) {
 
 function maybeFinish(active) {
   if (state.active !== active || active.cancelled) return;
+  if (active.engine !== 'native') return;
+  if (playback.paused) return; // resume() re-checks and finishes if needed
   if (!active.synthDone) return;
   if (active.pendingDecodes > 0) return;
   if (player && player.pending > 0) return;
@@ -329,6 +361,22 @@ function stopAlive() {
 function getAudioContext() {
   if (!audioContext) audioContext = new AudioContext();
   return audioContext;
+}
+
+async function suspendPlaybackContext() {
+  await getAudioContext().suspend();
+}
+
+async function resumePlaybackContext() {
+  const context = getAudioContext();
+  try {
+    await Promise.race([context.resume(), new Promise((resolve) => setTimeout(resolve, 250))]);
+  } catch {
+    // checked below
+  }
+  if (context.state === 'suspended') {
+    throw new Error('Trình duyệt chưa cho phát âm thanh - hãy bấm Đọc lại.');
+  }
 }
 
 function startKeepAlive() {
@@ -428,7 +476,7 @@ function pickSystemVoice(voiceName) {
  * page so content.js can explain why the neural voice was not used.
  */
 function startSystem(previous, reason) {
-  const { id, text, rate, tabId, voiceName, mode } = previous;
+  const { id, text, rate, tabId, voiceName, mode, voiceId } = previous;
   cancelActive({ silent: true });
 
   const chunks = chunkForSpeech(text);
@@ -444,7 +492,9 @@ function startSystem(previous, reason) {
     cancelled: false,
     index: 0,
     text,
-    rate,
+    rate: clampRate(rate),
+    voiceId: voiceId || lastSettings.voiceId,
+    voiceName: voiceName ?? lastSettings.systemVoiceName ?? '',
     mode,
     played: 0,
     inbox: new Map(),
@@ -453,47 +503,155 @@ function startSystem(previous, reason) {
     decodeChain: Promise.resolve(),
     synthDone: true,
     pendingDecodes: 0,
+    speaker: null,
   };
   state.active = active;
   state.engine = 'system';
+  playback.start('system', {
+    rate: active.rate,
+    voiceId: active.voiceId,
+    voiceName: active.voiceName,
+  });
 
-  const voice = pickSystemVoice(voiceName);
-  const speakNext = () => {
-    if (state.active !== active || active.cancelled) return;
-    if (active.index >= chunks.length) {
-      cancelActive({ silent: true });
-      emit('ended', { engine: 'system', id, tabId });
-      return;
-    }
-
-    const utterance = new SpeechSynthesisUtterance(chunks[active.index]);
-    active.index += 1;
-    utterance.rate = rate;
-    if (voice) {
-      utterance.voice = voice;
-      utterance.lang = voice.lang;
-    } else {
-      utterance.lang = DEFAULT_LANG;
-    }
-    utterance.onend = speakNext;
-    utterance.onerror = (event) => {
-      if (event.error === 'interrupted' || event.error === 'canceled') return;
-      if (state.active !== active) return;
-      cancelActive({ silent: true });
-      emit('error', { message: `Giọng hệ thống lỗi: ${event.error || 'không rõ'}`, tabId });
-    };
-    speechSynthesis.speak(utterance);
+  const talk = {
+    speak: (utterance) => speechSynthesis.speak(utterance),
+    cancel: () => speechSynthesis.cancel(),
+    pause: () => speechSynthesis.pause(),
+    resume: () => speechSynthesis.resume(),
   };
 
-  try {
-    speechSynthesis.cancel();
-  } catch {
-    // ignore
-  }
+  const speaker = new SystemSpeaker({
+    chunks,
+    rate: active.rate,
+    voiceName: active.voiceName,
+    speechSynthesis: talk,
+    Utterance: SpeechSynthesisUtterance,
+    pickVoice: pickSystemVoice,
+    defaultLang: DEFAULT_LANG,
+    onEnded: () => {
+      if (state.active !== active || active.cancelled) return;
+      cancelActive({ silent: true });
+      emit('ended', { engine: 'system', id, tabId });
+    },
+    onError: (fault) => {
+      if (state.active !== active || active.cancelled) return;
+      cancelActive({ silent: true });
+      emit('error', { message: `Giọng hệ thống lỗi: ${fault || 'không rõ'}`, tabId });
+    },
+  });
+  active.speaker = speaker;
+
   startAlive(tabId);
   emit('engine', { engine: 'system', reason: reason || 'forced', tabId });
+  emitPlayback(active);
   emit('alive', { tabId });
-  speakNext();
+  speaker.start();
+}
+
+// ---------------------------------------------------------------------------
+// Pause / resume / live settings
+// ---------------------------------------------------------------------------
+
+function activeMatchesTab(active, message) {
+  return (
+    message?.tabId == null ||
+    active?.tabId == null ||
+    active.tabId === message.tabId
+  );
+}
+
+async function handlePause(message) {
+  const active = state.active;
+  if (!active || active.cancelled) return { ok: true, state: PLAYBACK_STATES.IDLE };
+  if (!activeMatchesTab(active, message)) {
+    return { ok: false, error: 'not-active-tab', state: playback.state, engine: playback.engine };
+  }
+  if (playback.state !== PLAYBACK_STATES.PLAYING) {
+    return { ok: true, state: playback.state, engine: playback.engine };
+  }
+  try {
+    await playback.pause();
+  } catch (error) {
+    return {
+      ok: false,
+      error: String(error?.message || error),
+      state: playback.state,
+      engine: playback.engine,
+    };
+  }
+  if (state.active !== active) {
+    return { ok: true, state: playback.state, engine: playback.engine };
+  }
+  emitPlayback(active);
+  emit('alive', { tabId: active.tabId });
+  return { ok: true, state: playback.state, engine: playback.engine };
+}
+
+async function handleResume(message) {
+  const active = state.active;
+  if (!active || active.cancelled) return { ok: true, state: PLAYBACK_STATES.IDLE };
+  if (!activeMatchesTab(active, message)) {
+    return { ok: false, error: 'not-active-tab', state: playback.state, engine: playback.engine };
+  }
+  if (playback.state !== PLAYBACK_STATES.PAUSED) {
+    return { ok: true, state: playback.state, engine: playback.engine };
+  }
+  try {
+    await playback.resume();
+  } catch (error) {
+    return {
+      ok: false,
+      error: String(error?.message || error),
+      state: playback.state,
+      engine: playback.engine,
+    };
+  }
+  if (state.active !== active) {
+    return { ok: true, state: playback.state, engine: playback.engine };
+  }
+  emitPlayback(active);
+  emit('alive', { tabId: active.tabId });
+  if (active.engine === 'native') maybeFinish(active);
+  return { ok: true, state: playback.state, engine: playback.engine };
+}
+
+/**
+ * Live settings change while reading.
+ * - native: `active.rate` is read by decodeAndPush(), so the next sentence/
+ *   frame decoded uses the new rate; chunks already scheduled keep their rate.
+ *   The voice cannot change inside a running host job, so it applies to the
+ *   next Speak (the new voice id is already stored by the worker/popup).
+ * - system: SystemSpeaker updates its rate/voice for the next utterance.
+ */
+function handleUpdate(message) {
+  const settings = settingsFrom(message);
+  lastSettings = settings;
+  const active = state.active;
+  if (!active || active.cancelled) return { ok: true, active: false };
+
+  const rate = clampRate(settings.rate);
+  const voiceId = voiceOrDefault(settings.voiceId);
+  const voiceName = settings.systemVoiceName || '';
+  const changes = playback.update({ rate, voiceId, voiceName });
+
+  active.rate = rate;
+  active.voiceId = voiceId;
+  active.voiceName = voiceName;
+  if (active.engine === 'system' && active.speaker) {
+    active.speaker.update({ rate, voiceName });
+  }
+
+  if (changes.rateChanged || changes.voiceChanged) emitPlayback(active);
+  return {
+    ok: true,
+    active: true,
+    state: playback.state,
+    engine: active.engine,
+    rate: active.rate,
+    voiceId: active.voiceId,
+    voiceName: active.voiceName,
+    ...changes,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -503,11 +661,16 @@ function startSystem(previous, reason) {
 /** Cancel whatever is playing (native or system) and drop late host frames. */
 function cancelActive({ silent = false } = {}) {
   const active = state.active;
+  const engine = playback.engine || active?.engine || null;
   if (active) {
     active.cancelled = true;
     if (active.engine === 'native') {
       // The port lives in the service worker: ask it to stop the host job.
       sendToBackground({ type: MSG.NATIVE_STOP, request_id: active.id }).catch(() => {});
+    }
+    if (active.speaker) {
+      active.speaker.stop();
+      active.speaker = null;
     }
   }
   state.active = null;
@@ -522,10 +685,28 @@ function cancelActive({ silent = false } = {}) {
   } catch {
     // ignore
   }
+  // cancel() while paused can leave speechSynthesis stuck paused.
+  try {
+    speechSynthesis.resume?.();
+  } catch {
+    // ignore
+  }
   // Not `stopKeepAlive()`: a normal end must leave the model warm when preload
   // is on (see refreshKeepAlive), and only drop the tone when it should not.
   refreshKeepAlive();
 
+  const snapshotBeforeStop = playback.snapshot();
+  const wasActive = playback.active;
+  playback.stop();
+  if (wasActive) {
+    emit('playback', {
+      ...snapshotBeforeStop,
+      state: PLAYBACK_STATES.IDLE,
+      engine: snapshotBeforeStop.engine || engine,
+      id: active?.id ?? null,
+      tabId: active?.tabId ?? null,
+    });
+  }
   if (!silent) emit('stopped', { tabId: active?.tabId ?? null });
 }
 
@@ -555,6 +736,8 @@ function newPlayer(active) {
     },
     now: () => context.currentTime,
     onDrained: () => maybeFinish(active),
+    suspendAudio: () => suspendPlaybackContext(),
+    resumeAudio: () => resumePlaybackContext(),
   });
 }
 
@@ -578,7 +761,7 @@ async function handleSpeak(message) {
     id: newId(),
     tabId,
     text,
-    voiceName: settings.systemVoiceName,
+    voiceName: settings.systemVoiceName || '',
     rate,
     voiceId,
     mode,
@@ -634,8 +817,14 @@ async function handleSpeak(message) {
   state.active = active;
   state.engine = 'native';
   player = newPlayer(active);
+  playback.start('native', {
+    rate: active.rate,
+    voiceId: active.voiceId,
+    voiceName: active.voiceName,
+  });
   startKeepAlive();
   startAlive(tabId);
+  emitPlayback(active);
 
   // The worker posts this frame to the host port; the audio frames come back as
   // NATIVE_FRAME messages handled by onHostMessage().
@@ -755,7 +944,14 @@ async function handleStatus(message) {
       defaultVoice: native.voiceCache?.defaultVoice || null,
       voices: native.voiceCache?.voices.length || 0,
     },
-    active: state.active ? { id: state.active.id, engine: state.active.engine } : null,
+    active: state.active
+      ? {
+          id: state.active.id,
+          engine: state.active.engine,
+          state: playback.state,
+          tabId: state.active.tabId,
+        }
+      : null,
   };
 }
 
@@ -788,6 +984,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: true, accepted: true });
       return false;
     }
+    case PLAYBACK_MSG.PAUSE:
+      return respond(handlePause(message));
+    case PLAYBACK_MSG.RESUME:
+      return respond(handleResume(message));
+    case PLAYBACK_MSG.UPDATE:
+      sendResponse(handleUpdate(message));
+      return false;
     case MSG.STOP: {
       const activeTab = state.active?.tabId;
       // A tab that finishes sending STOP is the one that started playback; a

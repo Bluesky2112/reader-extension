@@ -17,7 +17,15 @@
 // (Chrome 114+), so "readaloud-keepalive" below only reports the document's
 // lifetime; it is not a lease on the worker and must not own the host.
 
-import { DEFAULTS, DEFAULT_VOICE_ID, ENGINES, MSG, TARGET, engineOrDefault } from './lib/constants.js';
+import {
+  DEFAULTS,
+  DEFAULT_VOICE_ID,
+  ENGINES,
+  MSG,
+  PLAYBACK_MSG,
+  TARGET,
+  engineOrDefault,
+} from './lib/constants.js';
 import {
   HOST_NAME,
   PING_TIMEOUT_MS,
@@ -48,7 +56,7 @@ const LEGACY_VOICE_IDS = new Set(['vi_VN-vais1000-medium', 'vi_VN-vais1000', 'pi
 // The offscreen document's `chrome` object exposes only `runtime` in MV3, so it
 // cannot read `chrome.storage` itself. The service worker is the settings owner
 // and attaches a snapshot to every message that needs one.
-const NEEDS_SETTINGS = new Set([MSG.SPEAK, MSG.WARM]);
+const NEEDS_SETTINGS = new Set([MSG.SPEAK, MSG.WARM, PLAYBACK_MSG.UPDATE]);
 
 // Messages that belong to the native transport. They are answered here and are
 // never forwarded to the offscreen document.
@@ -949,6 +957,14 @@ chrome.storage.onChanged.addListener((changes, area) => {
         disconnectHost();
       });
     return;
+  }
+
+  // Live playback settings (rate, native/system voice): relay to the offscreen
+  // document so an active read applies them according to its engine policy.
+  if (changes.rate || changes.voiceId || changes.systemVoiceName) {
+    hasOffscreenDocument()
+      .then((exists) => (exists ? forwardToEngine({ type: PLAYBACK_MSG.UPDATE }, null) : null))
+      .catch(() => {});
   }
 
   if (!changes.voiceId && !changes.engine && !changes.preload) return;

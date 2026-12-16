@@ -15,6 +15,7 @@ import path from 'node:path';
 import {
   TARGET,
   MSG,
+  PLAYBACK_MSG,
   ENGINES,
   DEFAULT_VOICE_ID,
   DEFAULTS,
@@ -82,6 +83,32 @@ test('MSG: the shipped message types, all namespaced tts/*', () => {
   // The removed Piper download flow must not sneak back in.
   assert.ok(!('MODEL_DOWNLOAD' in MSG), 'MSG.MODEL_DOWNLOAD belonged to the removed Piper engine');
   assert.ok(!('MODEL_REMOVE' in MSG), 'MSG.MODEL_REMOVE belonged to the removed Piper engine');
+});
+
+test('PLAYBACK_MSG: additive tts/* pause/resume/update types, disjoint from MSG', () => {
+  assert.deepEqual(Object.keys(PLAYBACK_MSG).sort(), ['PAUSE', 'RESUME', 'UPDATE']);
+  assert.deepEqual(PLAYBACK_MSG, {
+    PAUSE: 'tts/pause',
+    RESUME: 'tts/resume',
+    UPDATE: 'tts/update',
+  });
+
+  const values = Object.values(PLAYBACK_MSG);
+  for (const value of values) {
+    assert.ok(isNonEmptyString(value), `bad playback message type ${value}`);
+    assert.match(value, /^tts\/[a-z]+$/u, `playback message must be tts/<name>: ${value}`);
+  }
+  assert.equal(new Set(values).size, values.length, 'playback message types must be unique');
+
+  // Playback controls are additive: MSG keeps its exact key set (pinned above)
+  // and no value may collide with an existing protocol message.
+  const msgValues = new Set(Object.values(MSG));
+  for (const value of values) {
+    assert.ok(!msgValues.has(value), `PLAYBACK_MSG value ${value} must not collide with MSG`);
+  }
+  for (const key of Object.keys(MSG)) {
+    assert.ok(!(key in PLAYBACK_MSG), `PLAYBACK_MSG must not reuse MSG.${key}`);
+  }
 });
 
 test('ENGINES: exactly the three documented modes', () => {

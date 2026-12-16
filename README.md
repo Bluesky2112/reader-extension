@@ -12,8 +12,11 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
 
 ## Tính năng
 
-- **Giữ nguyên nút nổi khi bôi đen**: chọn văn bản → **🔊 Đọc**; `Esc` hoặc **⏹ Dừng đọc**
-  tắt tiếng ngay.
+- **Giữ nguyên nút nổi khi bôi đen**: chọn văn bản → **🔊 Đọc**; khi đang đọc hiện thanh
+  nổi gọn **⏸ Tạm dừng / ▶ Tiếp tục** và **⏹ Dừng**; `Esc` luôn dừng ngay. Nút nổi
+  không phá vùng chọn hay cuộn trang (click vào thanh không làm mất selection).
+- **Tạm dừng / Tiếp tục đúng vị trí**: xem mục
+  [Điều khiển phát](#điều-khiển-phát-tạm-dừngtiếp-tụcđổi-tốc-độgiọng) bên dưới.
 - **25 giọng VieNeu**: `Adam bựa` (mặc định), `Hải Đăng`, `Trúc Ly`, `Mai Anh`,
   `Thiện Minh`, … lấy từ `%APPDATA%\CVSS\voices\voices.json`; popup liệt kê đủ 25 giọng
   (ghi chú `offline`) và ghi nhớ lựa chọn.
@@ -38,6 +41,39 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
   có toast nêu lý do; watchdog 35 s không để UI treo.
 - **Offline & riêng tư**: không HTTP, không telemetry, không API key. Host chỉ đọc model/voices
   trên đĩa và ghi log `%LOCALAPPDATA%\ReadAloudLite\host.log` (không ghi nội dung văn bản).
+
+## Điều khiển phát (Tạm dừng/Tiếp tục/đổi tốc độ/giọng)
+
+- **Nút nổi gọn**: chọn văn bản → **🔊 Đọc**; khi đang đọc, thanh nổi ở góc dưới-phải gồm
+  **⏸ Tạm dừng** (đổi thành **▶ Tiếp tục** khi đã dừng tạm) và **⏹ Dừng**. `Esc` luôn dừng
+  ngay kể cả khi đang tạm dừng. Thanh nổi dùng `position: fixed` và chặn `mousedown`, nên
+  không làm mất vùng chọn, không đổi vị trí cuộn của trang và được gắn lại nếu SPA xóa node.
+- **Tạm dừng / Tiếp tục**:
+  - *VieNeu (native)*: tạm dừng **suspend `AudioContext`** — đồng hồ audio và toàn bộ
+    `AudioBufferSourceNode` trong hàng đợi đóng băng tại chỗ; tiếp tục **resume
+    `AudioContext`** nên phát tiếp đúng điểm đã dừng, không đọc lại từ đầu. Frame host vẫn
+    có thể được decode/xếp hàng trong lúc tạm dừng (hàng đợi vẫn đúng thứ tự `seq`).
+  - *Giọng hệ điều hành (fallback)*: gọi `speechSynthesis.pause()` / `speechSynthesis.resume()`;
+    utterance hiện tại tiếp tục đúng vị trí, không tạo utterance mới. Nếu câu kết thúc đúng
+    lúc tạm dừng, hàng đợi chờ và chỉ đọc câu kế tiếp khi resume.
+  - *Dừng*: dừng mọi source của `SpeechPlayer`, xóa hàng đợi/`inbox` frame, gửi `stop` cho
+    host, `speechSynthesis.cancel()` (kèm `resume()` để không kẹt trạng thái paused) và đưa
+    state machine về `idle`; callback muộn của utterance cũ bị bỏ qua.
+- **Đổi tốc độ / giọng khi đang đọc** (popup ghi vào `chrome.storage.sync`; background gửi
+  `tts/update` kèm snapshot settings tới offscreen; popup cũng đồng bộ lại slider/trạng thái
+  khi storage đổi):
+  - *VieNeu (native)*: **tốc độ** mới áp dụng cho **câu/frame kế tiếp được decode và xếp
+    hàng** (`SpeechPlayer.push(..., active.rate)`); các chunk đã xếp lịch giữ tốc độ cũ (cố ý
+    không reschedule để tránh hở/chồng tiếng trên timeline đã commit). **Giọng** không thể đổi
+    giữa một job host đang stream (host nhận một `voice_id` cho cả yêu cầu `speak`), nên
+    giọng mới có hiệu lực ở **lần đọc kế tiếp**.
+  - *Giọng hệ điều hành*: tốc độ và giọng mới áp dụng cho **utterance/câu kế tiếp**; câu đang
+    đọc không bị cắt hay đọc lại.
+  - Không có lỗi/deadlock khi đổi nhiều lần hoặc đổi lúc đang tạm dừng: state machine giữ
+    nguyên trạng thái paused/playing và lần đọc sau dùng settings mới nhất.
+- **Đồng bộ trạng thái**: offscreen phát event `playback` (`idle`/`playing`/`paused`, engine,
+  rate, giọng, `tabId`); content cập nhật nhãn nút nổi, popup hiển thị trạng thái
+  Đang đọc/Tạm dừng/Chưa đọc và đồng bộ slider tốc độ. Watchdog 35 s không chạy khi tạm dừng.
 
 ## Cài đặt
 
