@@ -10,7 +10,8 @@
     "offscreen",
     "nativeMessaging",
     "contextMenus",
-    "clipboardRead"
+    "clipboardRead",
+    "downloads"
   ],
   "commands": {
     "read-selection": {

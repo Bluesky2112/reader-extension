@@ -121,6 +121,7 @@
       <button type="button" id="resumePageButton" hidden>Tiếp tục đọc từ đoạn đã dừng</button>
       <button type="button" id="restartPageButton" hidden>Đọc từ đầu</button>
       <button type="button" id="clearPagePositionButton" hidden>Xóa vị trí đã lưu</button>
+      <button type="button" id="exportPageButton">Tải WAV trang này</button>
     </div>
     <div class="hint" id="pageReadHint" role="status"></div>
   </div>
@@ -230,8 +231,11 @@
     </ul>
     <div class="hint">
       Chuột phải trên trang để mở menu: Đọc đoạn đang chọn, Đọc từ clipboard,
-      Tạm dừng/Tiếp tục, Dừng đọc. Đổi phím tắt tại
+      Tạm dừng/Tiếp tục, Dừng đọc, Tải audio (.wav). Đổi phím tắt tại
       <code>chrome://extensions/shortcuts</code>.
+    </div>
+    <div class="hint">
+      Xuất WAV (48 kHz/16-bit/mono) cần native host VieNeu; giọng hệ điều hành không xuất được tệp.
     </div>
   </div>
 

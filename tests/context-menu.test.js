@@ -191,14 +191,13 @@ test('manifest: final permission set and shortcut commands match COMMANDS', () =
   assert.ok(Array.isArray(permissions));
   assert.deepEqual(
     [...permissions].sort(),
-    ['clipboardRead', 'contextMenus', 'nativeMessaging', 'offscreen', 'storage'],
-    'permissions must be exactly the documented five',
+    ['clipboardRead', 'contextMenus', 'downloads', 'nativeMessaging', 'offscreen', 'storage'],
+    'permissions must be exactly the documented six (downloads added by TEXT2SPEAK-19 for WAV export)',
   );
   for (const forbidden of [
     'activeTab',
     'tabs',
     'scripting',
-    'downloads',
     'unlimitedStorage',
     'webRequest',
     'webRequestBlocking',
@@ -294,6 +293,7 @@ test('README and popup document shortcuts, rebinding, clipboardRead, CLIPBOARD r
     'Đọc từ clipboard',
     'Tạm dừng/Tiếp tục',
     'Dừng đọc',
+    'Tải audio (.wav)',
   ]) {
     assert.ok(popup.includes(label), `popup.html must list the menu item "${label}"`);
   }
@@ -303,20 +303,21 @@ test('README and popup document shortcuts, rebinding, clipboardRead, CLIPBOARD r
 // 2. background.js runtime behavior against the chrome mock
 // ---------------------------------------------------------------------------
 
-test('setupContextMenus creates the four items with exact Vietnamese titles and initial states', async () => {
+test('setupContextMenus creates the five items with exact Vietnamese titles and initial states', async () => {
   const mock = createChromeMock();
   const mod = await loadBackground(mock);
 
   mod.setupContextMenus();
 
   assert.equal(mock.calls.menuRemovedAll, 1, 'menu setup must clear stale items first');
-  assert.equal(mock.calls.menuCreated.length, 4, 'exactly four context-menu items');
+  assert.equal(mock.calls.menuCreated.length, 5, 'exactly five context-menu items');
 
   const expectedTitles = {
     [MENU_IDS.READ_SELECTION]: 'Đọc đoạn đang chọn',
     [MENU_IDS.READ_CLIPBOARD]: 'Đọc từ clipboard',
     [MENU_IDS.TOGGLE_PAUSE]: 'Tạm dừng/Tiếp tục',
     [MENU_IDS.STOP]: 'Dừng đọc',
+    [MENU_IDS.EXPORT_SELECTION]: 'Tải audio (.wav)',
   };
   const byId = Object.fromEntries(mock.calls.menuCreated.map((item) => [item.id, item]));
   assert.deepEqual(
@@ -335,6 +336,7 @@ test('setupContextMenus creates the four items with exact Vietnamese titles and 
       [MENU_IDS.READ_CLIPBOARD]: true,
       [MENU_IDS.TOGGLE_PAUSE]: false,
       [MENU_IDS.STOP]: false,
+      [MENU_IDS.EXPORT_SELECTION]: false,
     },
     'initial enable state: only "Đọc từ clipboard" is on',
   );
@@ -367,6 +369,7 @@ test('selection reports and relayed playback events enable/disable the right men
     [MENU_IDS.READ_CLIPBOARD]: true,
     [MENU_IDS.TOGGLE_PAUSE]: false,
     [MENU_IDS.STOP]: false,
+    [MENU_IDS.EXPORT_SELECTION]: true,
   });
 
   // Selection cleared.
@@ -376,6 +379,7 @@ test('selection reports and relayed playback events enable/disable the right men
     { tab: { id: 7 } },
   );
   assert.equal(mock.lastUpdate(MENU_IDS.READ_SELECTION).enabled, false);
+  assert.equal(mock.lastUpdate(MENU_IDS.EXPORT_SELECTION).enabled, false);
 
   // Playback event relayed from the offscreen document (no sender.tab).
   dispatchRuntimeMessage(
@@ -392,6 +396,7 @@ test('selection reports and relayed playback events enable/disable the right men
     [MENU_IDS.READ_CLIPBOARD]: true,
     [MENU_IDS.TOGGLE_PAUSE]: true,
     [MENU_IDS.STOP]: true,
+    [MENU_IDS.EXPORT_SELECTION]: false,
   });
 
   // The relay broadcast reaches the tab and the popup channel.
@@ -419,6 +424,7 @@ test('selection reports and relayed playback events enable/disable the right men
     [MENU_IDS.READ_CLIPBOARD]: true,
     [MENU_IDS.TOGGLE_PAUSE]: false,
     [MENU_IDS.STOP]: false,
+    [MENU_IDS.EXPORT_SELECTION]: false,
   });
 
   // Playing again, then a terminal `stopped` event also disables them.
@@ -439,6 +445,7 @@ test('selection reports and relayed playback events enable/disable the right men
   );
   assert.equal(mock.lastUpdate(MENU_IDS.TOGGLE_PAUSE).enabled, false);
   assert.equal(mock.lastUpdate(MENU_IDS.STOP).enabled, false);
+  assert.equal(mock.lastUpdate(MENU_IDS.EXPORT_SELECTION).enabled, false);
 
   // A content script (sender.tab) may not inject playback events.
   mock.calls.menuUpdates.length = 0;

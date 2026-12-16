@@ -20,6 +20,7 @@ import {
   DEFAULT_LANG,
   DEFAULTS,
   EXPECTED_HOST_VERSION,
+  EXPORT_MSG,
   MSG,
   PLAYBACK_MSG,
   TARGET,
@@ -34,6 +35,7 @@ import { chunkForSpeech } from './lib/text.js';
 import { cleanText } from './lib/clean-text.js';
 import { prepareSpeechText } from './lib/speech-rules.js';
 import { PROTOCOL, normaliseVoices } from './lib/native.js';
+import { WAV_MIME, base64ToBytes } from './lib/wav.js';
 
 // Chrome closes an idle offscreen document after ~30 s, which is harmless: the
 // service worker keeps the native port - and therefore the host and its
@@ -103,6 +105,83 @@ function emit(type, detail = {}) {
   chrome.runtime
     .sendMessage({ target: TARGET.BACKGROUND, type: MSG.EVENT, event: { type, ...detail } })
     .catch(() => {});
+}
+
+// ---------------------------------------------------------------------------
+// WAV export Blob staging (TEXT2SPEAK-19)
+// ---------------------------------------------------------------------------
+//
+// The service worker has no DOM/Blob and Chrome's data-URL path is limited
+// (~2 MB IPC), which is too small for a real multi-MB WAV. The worker streams
+// the finished WAV as base64 chunks to this offscreen document, which
+// assembles them into a Blob and returns a `blob:` URL for
+// chrome.downloads.download. The URL is revoked after 60 s.
+
+const exportBlobs = new Map();
+const BLOB_URL_TTL_MS = 60_000;
+const BLOB_MAX_ENTRIES = 4;
+
+function exportBlobId(message) {
+  return typeof message?.id === 'string' ? message.id.trim() : '';
+}
+
+/** Open a staging buffer for one export. `{ok:true}` or `{ok:false, error}`. */
+function startExportBlob(message, store = exportBlobs) {
+  const id = exportBlobId(message);
+  if (!id) return { ok: false, error: 'Thiếu mã bộ đệm WAV.' };
+  if (!store || typeof store.get !== 'function') {
+    return { ok: false, error: 'Bộ đệm WAV không khả dụng.' };
+  }
+  if (store.has(id)) return { ok: false, error: 'Bộ đệm WAV đã tồn tại.' };
+  const maxEntries = typeof BLOB_MAX_ENTRIES === 'number' ? BLOB_MAX_ENTRIES : 4;
+  if (typeof store.size === 'number' && store.size >= maxEntries) {
+    return { ok: false, error: 'Quá nhiều bộ đệm WAV đang mở.' };
+  }
+  store.set(id, { parts: [], bytes: 0 });
+  return { ok: true };
+}
+
+/** Append one base64 PCM/WAV chunk to an open buffer. */
+function appendExportBlobChunk(message, store = exportBlobs) {
+  const id = exportBlobId(message);
+  const entry = id && store && typeof store.get === 'function' ? store.get(id) : null;
+  if (!entry) return { ok: false, error: 'Không tìm thấy bộ đệm WAV.' };
+  let chunk;
+  try {
+    chunk = base64ToBytes(String(message?.bytes_b64 ?? ''));
+  } catch {
+    return { ok: false, error: 'Dữ liệu WAV không hợp lệ.' };
+  }
+  entry.parts.push(chunk);
+  entry.bytes += chunk.length;
+  return { ok: true, bytes: entry.bytes };
+}
+
+/** Close an open buffer, build a Blob and return its `blob:` URL (revoked after 60 s). */
+function commitExportBlob(message, store = exportBlobs) {
+  const id = exportBlobId(message);
+  const entry = id && store && typeof store.get === 'function' ? store.get(id) : null;
+  if (!entry) return { ok: false, error: 'Không tìm thấy bộ đệm WAV.' };
+  if (typeof store.delete === 'function') store.delete(id);
+  if (!entry.bytes || !Array.isArray(entry.parts) || entry.parts.length === 0) {
+    return { ok: false, error: 'Không có dữ liệu WAV để tạo tệp.' };
+  }
+  try {
+    const blob = new Blob(entry.parts, { type: WAV_MIME });
+    const url = URL.createObjectURL(blob);
+    const ttl = typeof BLOB_URL_TTL_MS === 'number' ? BLOB_URL_TTL_MS : 60_000;
+    const timer = setTimeout(() => {
+      try {
+        URL.revokeObjectURL?.(url);
+      } catch {
+        // already revoked or the document went away
+      }
+    }, ttl);
+    timer?.unref?.();
+    return { ok: true, url, bytes: entry.bytes };
+  } catch {
+    return { ok: false, error: 'Không tạo được tệp WAV.' };
+  }
 }
 
 // MV3 offscreen documents get only `chrome.runtime` (no `chrome.storage`), so
@@ -700,13 +779,19 @@ function handleUpdate(message) {
 // Stop / cancel
 // ---------------------------------------------------------------------------
 
-/** Cancel whatever is playing (native or system) and drop late host frames. */
-function cancelActive({ silent = false } = {}) {
+/**
+ * Cancel whatever is playing (native or system) and drop late host frames.
+ * `skipNativeStop` (TEXT2SPEAK-19): when the background stops playback to free
+ * the host's single synthesis slot for a WAV export, it already supersedes the
+ * old job by posting a new `speak`; a late `stop` from here would instead cancel
+ * the export job, so the caller asks us to skip the NATIVE_STOP message.
+ */
+function cancelActive({ silent = false, skipNativeStop = false } = {}) {
   const active = state.active;
   const engine = playback.engine || active?.engine || null;
   if (active) {
     active.cancelled = true;
-    if (active.engine === 'native') {
+    if (active.engine === 'native' && !skipNativeStop) {
       // The port lives in the service worker: ask it to stop the host job.
       sendToBackground({ type: MSG.NATIVE_STOP, request_id: active.id }).catch(() => {});
     }
@@ -1071,7 +1156,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // tab closing must not silence another tab's reading.
       if (message.tabId == null || activeTab == null || activeTab === message.tabId) {
         speakGeneration += 1;
-        cancelActive();
+        cancelActive({ skipNativeStop: message.skipNativeStop === true });
       }
       sendResponse({ ok: true });
       return false;
@@ -1096,6 +1181,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: true });
       return false;
     }
+    case EXPORT_MSG.BLOB_START:
+      return respond(Promise.resolve(startExportBlob(message)));
+    case EXPORT_MSG.BLOB_CHUNK:
+      return respond(Promise.resolve(appendExportBlobChunk(message)));
+    case EXPORT_MSG.BLOB_COMMIT:
+      return respond(Promise.resolve(commitExportBlob(message)));
     default:
       return false;
   }

@@ -115,17 +115,17 @@ test('manifest.json: MV3, version 3.1.0, every declared entry file exists', () =
   assert.deepEqual([...der.subarray(0, 2)], [0x30, 0x82], 'key must be DER SEQUENCE (long form)');
 });
 
-test('manifest permissions are exactly [storage, offscreen, nativeMessaging, contextMenus, clipboardRead]', () => {
+test('manifest permissions are exactly [storage, offscreen, nativeMessaging, contextMenus, clipboardRead, downloads]', () => {
   const { permissions } = manifest;
   assert.ok(Array.isArray(permissions));
   assert.deepEqual(
     [...permissions].sort(),
-    ['clipboardRead', 'contextMenus', 'nativeMessaging', 'offscreen', 'storage'],
-    'permissions must be exactly storage + offscreen + nativeMessaging + contextMenus + clipboardRead',
+    ['clipboardRead', 'contextMenus', 'downloads', 'nativeMessaging', 'offscreen', 'storage'],
+    'permissions must be exactly storage + offscreen + nativeMessaging + contextMenus + clipboardRead + downloads (WAV export, TEXT2SPEAK-19)',
   );
 
   // Nothing the extension does not use: every extra permission is a prompt.
-  for (const forbidden of ['activeTab', 'tabs', 'scripting', 'downloads', 'unlimitedStorage', 'webRequest', 'webRequestBlocking']) {
+  for (const forbidden of ['activeTab', 'tabs', 'scripting', 'unlimitedStorage', 'webRequest', 'webRequestBlocking']) {
     assert.ok(!permissions.includes(forbidden), `${forbidden} is not needed and must not be requested`);
   }
 
@@ -678,11 +678,47 @@ test('manifest key: a 294-byte DER public key yields the registry extension id',
   }
 });
 
-test('the removed lib/wav.js helper is gone and nothing imports it', () => {
-  assert.ok(!exists('lib', 'wav.js'), 'lib/wav.js belonged to the removed WASM engine');
+test('lib/wav.js is the TEXT2SPEAK-19 pure WAV helper imported only by background.js and offscreen.js', () => {
+  // The Piper/WASM era helper was removed in 3.1.0; TEXT2SPEAK-19 deliberately
+  // re-adds lib/wav.js as the pure PCM/WAV + base64 helper (no WASM, no Node
+  // APIs, no logging): background.js merges the host frames and chunks the
+  // finished WAV, offscreen.js decodes the chunks and builds the download Blob.
+  assert.ok(exists('lib', 'wav.js'), 'lib/wav.js must exist for WAV export (TEXT2SPEAK-19)');
+  const wavSource = read('lib', 'wav.js');
+  assert.doesNotMatch(
+    wavSource,
+    REMOVED_ENGINE,
+    'lib/wav.js must not reference the removed Piper/WASM engine',
+  );
+  assert.doesNotMatch(wavSource, /\.onnx|\.wasm|piper/iu, 'lib/wav.js is a pure JS helper');
+  assert.doesNotMatch(
+    wavSource,
+    /\bconsole\s*\./u,
+    'lib/wav.js must never log (it processes user text audio)',
+  );
+
+  // Only the service worker and the offscreen staging document import it:
+  // content/offscreen/popup must keep content.js and popup.js free of it.
   const shipped = walk(ROOT).filter((file) => isJs(file) || isHtml(file));
-  const offenders = shipped.filter((file) => /(?:^|[\\/])wav\.js/u.test(readFileSync(file, 'utf8')));
-  assert.deepEqual(offenders.map(rel), [], 'no shipped file may import lib/wav.js');
+  const offenders = shipped
+    .filter((file) => /(?:^|[\\/])wav\.js/u.test(readFileSync(file, 'utf8')))
+    .map(rel);
+  assert.deepEqual(
+    offenders,
+    ['background.js', 'offscreen.js'],
+    'only background.js and offscreen.js may import lib/wav.js',
+  );
+  assert.match(
+    read('background.js'),
+    /import\s*\{[^}]*\}\s*from\s*['"]\.\/lib\/wav\.js['"]/u,
+    'background.js must import the pure WAV helper via ESM',
+  );
+  const offscreenImport = read('offscreen.js').match(
+    /import\s*\{([^}]*)\}\s*from\s*['"]\.\/lib\/wav\.js['"]/u,
+  );
+  assert.ok(offscreenImport, 'offscreen.js must import the WAV helpers via ESM');
+  assert.match(offscreenImport[1], /\bWAV_MIME\b/u, 'offscreen.js must import WAV_MIME');
+  assert.match(offscreenImport[1], /\bbase64ToBytes\b/u, 'offscreen.js must import base64ToBytes');
 });
 
 test('content.js selection normalisation keeps punctuation and paragraph newlines', () => {

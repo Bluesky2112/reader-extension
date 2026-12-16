@@ -25,14 +25,18 @@ import {
   DEFAULT_VOICE_ID,
   ENGINES,
   EXPECTED_HOST_VERSION,
+  EXPORT_LIMITS,
+  EXPORT_MSG,
   MENU_IDS,
   MSG,
   PAUSE_DEFAULTS,
   PLAYBACK_MSG,
   TARGET,
+  clampRate,
   engineOrDefault,
   evaluateHostVersion,
   speechOptionsFrom,
+  voiceOrDefault,
 } from './lib/constants.js';
 import {
   HOST_NAME,
@@ -42,6 +46,18 @@ import {
   isNativeUnavailableError,
   normaliseVoices,
 } from './lib/native.js';
+import { cleanText } from './lib/clean-text.js';
+import { prepareSpeechText } from './lib/speech-rules.js';
+import {
+  WAV_BITS_PER_SAMPLE,
+  WAV_CHANNELS,
+  WAV_SAMPLE_RATE,
+  base64ToBytes,
+  buildWav,
+  bytesToBase64,
+  extractPcmFromWav,
+  wavFilename,
+} from './lib/wav.js';
 
 const OFFSCREEN_PATH = 'offscreen.html';
 const OFFSCREEN_URL = chrome.runtime.getURL(OFFSCREEN_PATH);
@@ -66,15 +82,17 @@ const LEGACY_VOICE_IDS = new Set(['vi_VN-vais1000-medium', 'vi_VN-vais1000', 'pi
 // and attaches a snapshot to every message that needs one.
 const NEEDS_SETTINGS = new Set([MSG.SPEAK, MSG.WARM, PLAYBACK_MSG.UPDATE]);
 
-// The four right-click items. "Đọc đoạn đang chọn" is enabled only when the
-// focused tab reports a selection; pause/resume and stop are enabled while a
-// read is active (see syncContextMenuState). Users can rebind the global
-// shortcuts in chrome://extensions/shortcuts - the ids match manifest.commands.
+// The five right-click items. "Đọc đoạn đang chọn" and "Tải audio (.wav)" are
+// enabled only when the focused tab reports a selection; pause/resume and stop
+// are enabled while a read is active (see syncContextMenuState). Users can
+// rebind the global shortcuts in chrome://extensions/shortcuts - the ids match
+// manifest.commands.
 const CONTEXT_MENUS = [
   { id: MENU_IDS.READ_SELECTION, title: 'Đọc đoạn đang chọn' },
   { id: MENU_IDS.READ_CLIPBOARD, title: 'Đọc từ clipboard' },
   { id: MENU_IDS.TOGGLE_PAUSE, title: 'Tạm dừng/Tiếp tục' },
   { id: MENU_IDS.STOP, title: 'Dừng đọc' },
+  { id: MENU_IDS.EXPORT_SELECTION, title: 'Tải audio (.wav)' },
 ];
 
 // Mirror of the offscreen playback state, updated from relayed events. It is
@@ -316,6 +334,12 @@ function hostVersionNotice(version) {
 
 /** The browser has no usable host: give up for this session (no retries). */
 function markUnavailable(reason) {
+  // A running WAV export cannot finish without the host: fail it clearly.
+  if (exportJob) {
+    abortExport(exportJob, 'NATIVE_UNAVAILABLE', 'Native host không còn khả dụng khi đang xuất WAV.', {
+      stopHost: false,
+    });
+  }
   native.unavailable = true;
   native.state = 'unavailable';
   native.lastError = reason || 'native-unavailable';
@@ -379,6 +403,13 @@ function onHostDisconnect() {
 
   if (native.unavailable) return;
 
+  // A WAV export streaming over this port cannot continue after a crash.
+  if (exportJob) {
+    abortExport(exportJob, 'HOST_CRASHED', 'Native host ngắt kết nối khi đang xuất WAV.', {
+      stopHost: false,
+    });
+  }
+
   native.state = 'connecting';
   relayEvent({ type: 'host', state: 'disconnected', message });
 
@@ -436,6 +467,17 @@ function onHostFrame(message) {
     const finish = cacheWaiters.get(message.request_id);
     cacheWaiters.delete(message.request_id);
     finish(message);
+    return;
+  }
+
+  // WAV export frames (TEXT2SPEAK-19): intercept before anything else so they
+  // are collected here and NEVER relayed to the offscreen player.
+  if (
+    exportJob &&
+    message.request_id === exportJob.requestId &&
+    (message.ok === false || 'audio_b64' in message || message.done === true)
+  ) {
+    handleExportFrame(message);
     return;
   }
 
@@ -507,6 +549,17 @@ function onHostFrame(message) {
 function onHostError(message) {
   const code = message.error?.code || 'SYNTH_FAILED';
   const text = message.error?.message || 'Bộ đọc VieNeu gặp lỗi.';
+  // A host error answering the active WAV export belongs to the export job and
+  // must not be relayed to the offscreen player.
+  if (exportJob && message.request_id === exportJob.requestId) {
+    abortExport(
+      exportJob,
+      code,
+      code === 'CANCELLED' ? 'Đã hủy xuất WAV.' : message.error?.message || 'Bộ đọc VieNeu gặp lỗi khi xuất WAV.',
+      { stopHost: false },
+    );
+    return;
+  }
   // Never swallow a host error: the request id and the code are what make a
   // reported bug diagnosable from the worker console. CANCELLED is the answer to
   // a stop we asked for, so logging it would bury the real failures.
@@ -679,6 +732,75 @@ async function forwardToEngine(message, tabId) {
   throw lastError || new Error('Không kết nối được audio host');
 }
 
+/**
+ * Send one message to the offscreen document with the same connect-race retry
+ * as forwardToEngine() (its listener may not exist yet right after
+ * createDocument()). Used by the TEXT2SPEAK-19 WAV Blob staging protocol.
+ */
+async function sendToAudioDocument(payload) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    await ensureOffscreen();
+    try {
+      const response = await chrome.runtime.sendMessage(payload);
+      return response ?? { ok: true };
+    } catch (error) {
+      lastError = error;
+      const text = String(error?.message || error);
+      if (!/Receiving end does not exist|Could not establish connection/i.test(text)) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    }
+  }
+  throw lastError || new Error('Không kết nối được audio host');
+}
+
+/**
+ * Stream the finished WAV bytes to the offscreen document as base64 chunks
+ * (1.5 MiB each, divisible by 3 so no padding inside a chunk), which builds a
+ * Blob and returns a `blob:` URL. Avoids Chrome's ~2 MB data-URL IPC limit.
+ */
+const BLOB_CHUNK_BYTES = 0x180000;
+
+async function createWavBlobUrl(wavBytes) {
+  const id = newRequestId();
+  const started = await sendToAudioDocument({
+    target: TARGET.OFFSCREEN,
+    type: EXPORT_MSG.BLOB_START,
+    id,
+  });
+  if (!started || started.ok === false) {
+    throw new Error(started?.error || 'Không khởi tạo được bộ đệm WAV.');
+  }
+
+  let index = 0;
+  for (let offset = 0; offset < wavBytes.length; offset += BLOB_CHUNK_BYTES) {
+    const slice = wavBytes.subarray(offset, Math.min(offset + BLOB_CHUNK_BYTES, wavBytes.length));
+    const response = await sendToAudioDocument({
+      target: TARGET.OFFSCREEN,
+      type: EXPORT_MSG.BLOB_CHUNK,
+      id,
+      index,
+      bytes_b64: bytesToBase64(slice),
+    });
+    if (!response || response.ok === false) {
+      throw new Error(response?.error || 'Không chuyển được dữ liệu WAV.');
+    }
+    index += 1;
+  }
+
+  const commit = await sendToAudioDocument({
+    target: TARGET.OFFSCREEN,
+    type: EXPORT_MSG.BLOB_COMMIT,
+    id,
+  });
+  if (!commit || commit.ok === false || typeof commit.url !== 'string' || !commit.url) {
+    throw new Error(commit?.error || 'Không tạo được tệp WAV để tải.');
+  }
+  return commit.url;
+}
+
 function relayEvent(event) {
   if (!event || typeof event !== 'object') return;
   trackPlaybackEvent(event);
@@ -698,6 +820,11 @@ function relayEvent(event) {
  * closing the audio document must never be enough on its own.
  */
 function disconnectHost() {
+  if (exportJob) {
+    abortExport(exportJob, 'HOST_STOPPED', 'Đã dừng native host khi đang xuất WAV.', {
+      stopHost: false,
+    });
+  }
   clearReconnect();
   clearPingWatchdog();
   const port = native.port;
@@ -901,6 +1028,7 @@ function contextMenuEnabledState() {
     [MENU_IDS.READ_CLIPBOARD]: true,
     [MENU_IDS.TOGGLE_PAUSE]: reading,
     [MENU_IDS.STOP]: reading,
+    [MENU_IDS.EXPORT_SELECTION]: currentSelectionState(),
   };
 }
 
@@ -921,7 +1049,7 @@ function syncContextMenuState() {
 }
 
 /**
- * Create the four right-click items. Called from boot() (onInstalled/onStartup):
+ * Create the five right-click items. Called from boot() (onInstalled/onStartup):
  * removeAll first makes a reload idempotent and avoids duplicate-id errors.
  */
 export function setupContextMenus() {
@@ -951,10 +1079,13 @@ export function setupContextMenus() {
   }
 }
 
-async function sendToTab(tabId, message) {
+async function sendToTab(tabId, message, options) {
   if (typeof tabId !== 'number' || tabId < 0) return false;
   try {
-    await chrome.tabs.sendMessage(tabId, message);
+    // Existing callers pass no options (broadcast to the tab's frames as before);
+    // frame-targeted commands pass `{ frameId }` so only that frame handles them.
+    if (options === undefined) await chrome.tabs.sendMessage(tabId, message);
+    else await chrome.tabs.sendMessage(tabId, message, options);
     return true;
   } catch {
     // No content script in that tab (chrome:// page, closed tab, ...).
@@ -1059,6 +1190,302 @@ async function queryPlaybackSnapshot() {
   return { ...playbackState };
 }
 
+// ---------------------------------------------------------------------------
+// WAV export (TEXT2SPEAK-19)
+// ---------------------------------------------------------------------------
+//
+// The native port lives here, so the export collector lives here too (not in
+// the offscreen document, which Chrome can close after ~30 s idle and which
+// only plays live audio). The host streams the same 48 kHz / 16-bit / mono WAV
+// frames used for playback, answering `speak`; frames for the export request
+// id are intercepted in onHostFrame() BEFORE relayHostFrame() and never reach
+// the player. Each frame's header is stripped, its PCM bytes are concatenated
+// in `seq` order (pauses are baked into the PCM by the host, so they survive
+// byte-for-byte) and one canonical header is written over the merged PCM
+// before chrome.downloads.download() saves a safe, text-free filename.
+//
+// The host has a single synthesis slot: starting an export stops current
+// playback with a toast, and a new read/stop cancels an in-progress export with
+// a clear error. Text is never logged, put in a filename, or included in an
+// error message.
+
+let exportJob = null;
+// Guards the async setup window (settings read + playback stop) so two quick
+// clicks cannot both start an export.
+let exportStarting = false;
+
+function abortExport(job, code, errorText, { stopHost = false } = {}) {
+  if (!job || job.finished) return;
+  job.finished = true;
+  if (job.timer) clearTimeout(job.timer);
+  job.timer = null;
+  if (exportJob === job) exportJob = null;
+  job.pcmChunks = [];
+  job.pending.clear();
+  if (stopHost) postHost({ type: 'stop', request_id: job.requestId });
+  relayEvent({
+    type: 'export',
+    state: 'error',
+    code,
+    error: errorText,
+    tabId: job.tabId,
+  });
+}
+
+async function finalizeExport(job) {
+  if (!job || job.finished) return;
+  job.finished = true;
+  if (job.timer) clearTimeout(job.timer);
+  job.timer = null;
+  if (exportJob === job) exportJob = null;
+
+  try {
+    if (!job.pcmChunks.length || job.pcmBytes === 0) {
+      relayEvent({
+        type: 'export',
+        state: 'error',
+        code: 'NO_AUDIO',
+        error: 'Không nhận được dữ liệu audio từ bộ đọc VieNeu.',
+        tabId: job.tabId,
+      });
+      return;
+    }
+    const wav = buildWav(job.pcmChunks, {
+      sampleRate: WAV_SAMPLE_RATE,
+      channels: WAV_CHANNELS,
+      bitsPerSample: WAV_BITS_PER_SAMPLE,
+    });
+    const filename = wavFilename(new Date());
+    const url = await createWavBlobUrl(wav);
+    await chrome.downloads.download({
+      url,
+      filename,
+      saveAs: false,
+      conflictAction: 'uniquify',
+    });
+    relayEvent({ type: 'export', state: 'done', filename, tabId: job.tabId });
+  } catch (error) {
+    relayEvent({
+      type: 'export',
+      state: 'error',
+      code: 'DOWNLOAD_FAILED',
+      error: `Không tải được tệp WAV: ${String(error?.message || error)}`,
+      tabId: job.tabId,
+    });
+  } finally {
+    job.pcmChunks = [];
+    job.pending.clear();
+  }
+}
+
+function handleExportFrame(message) {
+  const job = exportJob;
+  if (!job || job.finished || message.request_id !== job.requestId) return;
+
+  if (message.ok === false) {
+    const code = message.error?.code || 'SYNTH_FAILED';
+    const text =
+      code === 'CANCELLED'
+        ? 'Đã hủy xuất WAV.'
+        : message.error?.message || 'Bộ đọc VieNeu gặp lỗi khi xuất WAV.';
+    abortExport(job, code, text, { stopHost: false });
+    return;
+  }
+
+  if ('audio_b64' in message) {
+    const seq = Number.isInteger(message.seq) ? message.seq : job.nextSeq;
+    job.pending.set(seq, message);
+
+    // Drain in `seq` order from nextSeq; a missing seq simply appends, and an
+    // out-of-order frame waits for the gap to fill (host sends in order).
+    while (job.pending.has(job.nextSeq)) {
+      const frame = job.pending.get(job.nextSeq);
+      job.pending.delete(job.nextSeq);
+      job.nextSeq += 1;
+      let pcm;
+      try {
+        const bytes = base64ToBytes(String(frame.audio_b64 ?? ''));
+        pcm = extractPcmFromWav(bytes, {
+          sampleRate: WAV_SAMPLE_RATE,
+          channels: WAV_CHANNELS,
+          bitsPerSample: WAV_BITS_PER_SAMPLE,
+        });
+      } catch {
+        abortExport(job, 'BAD_FRAME', 'Dữ liệu WAV từ host không hợp lệ.', { stopHost: true });
+        return;
+      }
+      job.pcmChunks.push(pcm);
+      job.pcmBytes += pcm.length;
+      if (job.pcmBytes > EXPORT_LIMITS.maxBytes) {
+        abortExport(
+          job,
+          'TOO_LARGE',
+          `Tệp WAV vượt quá giới hạn ${Math.round(EXPORT_LIMITS.maxBytes / (1024 * 1024))} MB - hãy chọn đoạn ngắn hơn.`,
+          { stopHost: true },
+        );
+        return;
+      }
+    }
+  }
+
+  if (message.done === true) {
+    job.doneSeen = true;
+  }
+
+  // Only finalize once every buffered frame has been drained (normally the
+  // done frame arrives alone after all audio frames, in order).
+  if (job.doneSeen && !job.finished && job.pending.size === 0) {
+    finalizeExport(job);
+  }
+}
+
+const EXPORT_PORT_ERROR =
+  'Chưa kết nối được bộ đọc VieNeu (native host chưa cài hoặc chưa sẵn sàng). Giọng hệ điều hành không xuất được tệp WAV - hãy chạy install.ps1 / scripts\\update-host.ps1 rồi thử lại.';
+
+async function startExport(message, sender) {
+  const tabId = sender?.tab?.id ?? message?.tabId ?? null;
+  const busy = () => ({
+    ok: false,
+    code: 'EXPORT_BUSY',
+    error: 'Đang xuất tệp WAV khác - hãy chờ xong rồi thử lại.',
+  });
+
+  if (exportJob || exportStarting) return busy();
+
+  const rawText = String(message?.text ?? '').trim();
+  if (!rawText) {
+    return { ok: false, code: 'EMPTY_TEXT', error: 'Không có văn bản để xuất WAV.' };
+  }
+  // Cheap raw-input guard: content.js already cuts to 3000, so only a direct
+  // sender with a huge raw string is rejected here (existing TOO_LONG path).
+  if (rawText.length > EXPORT_LIMITS.maxChars) {
+    return {
+      ok: false,
+      code: 'TOO_LONG',
+      error: `Văn bản quá dài để xuất WAV (tối đa ${EXPORT_LIMITS.maxChars.toLocaleString('vi-VN')} ký tự). Hãy chọn đoạn ngắn hơn.`,
+    };
+  }
+
+  exportStarting = true;
+  try {
+    const settings = await readSettings();
+    if (exportJob) return busy();
+
+    const mode = engineOrDefault(settings.engine);
+    if (mode === 'system') {
+      return {
+        ok: false,
+        code: 'SYSTEM_ENGINE',
+        error:
+          'Giọng hệ điều hành không xuất được tệp WAV. Hãy chọn VieNeu (native) hoặc chế độ Tự động khi host VieNeu sẵn sàng.',
+      };
+    }
+
+    // Same pre-processing pipeline as the offscreen handleSpeak(): clean markdown/
+    // emoji/URL/e-mail/abbreviations, then dictionary + Vietnamese normalisation.
+    // Never log the text here.
+    const cleaningOn = settings.cleanText !== false;
+    const abbreviationsOn = settings.cleanAbbreviations !== false;
+    const cleaned =
+      cleaningOn || abbreviationsOn
+        ? cleanText(rawText, {
+            markdown: cleaningOn,
+            emoji: cleaningOn,
+            removeUrls: cleaningOn,
+            removeEmails: cleaningOn,
+            abbreviations: abbreviationsOn,
+          })
+        : rawText;
+    let text = prepareSpeechText(cleaned, {
+      dictionary: settings.speechDictionary,
+      normalizeSpeech: settings.normalizeSpeech !== false,
+    });
+    if (!text) {
+      return { ok: false, code: 'EMPTY_TEXT', error: 'Không có văn bản để xuất WAV.' };
+    }
+    if (text.length > EXPORT_LIMITS.maxChars) {
+      // Cleanup/dictionary/date-time-%/decimal expansion can push a raw text
+      // that content.js already capped at 3000 over the cap. Keep the first
+      // part at a word boundary (content already toasts "chỉ xuất WAV phần
+      // đầu") instead of rejecting the export with TOO_LONG.
+      const cut = text.slice(0, EXPORT_LIMITS.maxChars);
+      const boundary = Math.max(cut.lastIndexOf(' '), cut.lastIndexOf('\n'));
+      const truncated = (boundary > 0 ? cut.slice(0, boundary) : cut).trim();
+      if (!truncated) {
+        return { ok: false, code: 'EMPTY_TEXT', error: 'Không có văn bản để xuất WAV.' };
+      }
+      text = truncated;
+    }
+
+    const port = ensurePort();
+    if (!port) {
+      return { ok: false, code: 'NATIVE_UNAVAILABLE', error: EXPORT_PORT_ERROR };
+    }
+
+    // The host has ONE synthesis slot. Stop current playback with a notice first;
+    // skipNativeStop avoids a late host `stop` racing the export `speak` (the new
+    // speak supersedes the old host job).
+    const snapshot = await queryPlaybackSnapshot();
+    if (snapshot.active || playbackState.active) {
+      try {
+        await chrome.runtime.sendMessage({
+          target: TARGET.OFFSCREEN,
+          type: MSG.STOP,
+          skipNativeStop: true,
+        });
+      } catch {
+        // The offscreen document may already be gone.
+      }
+      resetPlaybackState();
+      showTabToast(tabId, 'Đã dừng đọc để xuất tệp WAV.', 3500);
+    }
+
+    const job = {
+      requestId: newRequestId(),
+      tabId,
+      pcmChunks: [],
+      pcmBytes: 0,
+      pending: new Map(),
+      nextSeq: 0,
+      doneSeen: false,
+      timer: null,
+      finished: false,
+    };
+    job.timer = setTimeout(() => {
+      abortExport(job, 'TIMEOUT', 'Xuất WAV quá thời gian cho phép - đã hủy.', { stopHost: true });
+    }, EXPORT_LIMITS.timeoutMs);
+    exportJob = job;
+
+    const sent = postHost({
+      type: 'speak',
+      request_id: job.requestId,
+      text,
+      voice_id: voiceOrDefault(settings.voiceId),
+      speed: clampRate(settings.rate),
+      options: speechOptionsFrom(settings),
+    });
+    if (!sent) {
+      if (job.timer) clearTimeout(job.timer);
+      job.timer = null;
+      job.finished = true;
+      if (exportJob === job) exportJob = null;
+      return {
+        ok: false,
+        code: 'NATIVE_UNAVAILABLE',
+        error: native.lastError
+          ? `Không gửi được yêu cầu tới bộ đọc VieNeu: ${native.lastError}`
+          : 'Không gửi được yêu cầu tới bộ đọc VieNeu.',
+      };
+    }
+    // The export speak supersedes any previous host job; clear the stale read id
+    // so a later host disconnect cannot report it as a crashed playback.
+    native.activeRequest = null;
+    return { ok: true, started: true, tabId };
+  } finally {
+    exportStarting = false;
+  }
+}
+
 export async function togglePlaybackAction() {
   const snapshot = await queryPlaybackSnapshot();
   if (!snapshot.active) return { ok: true, noop: true };
@@ -1078,6 +1505,9 @@ export async function togglePlaybackAction() {
 }
 
 export async function stopPlaybackAction() {
+  // Stop while a WAV export is running cancels the export too (the host slot
+  // is shared; the export already stopped offscreen playback).
+  if (exportJob) abortExport(exportJob, 'CANCELLED', 'Đã hủy xuất WAV.', { stopHost: true });
   const canCheck = typeof chrome.runtime.getContexts === 'function';
   if (canCheck && !(await hasOffscreenDocument())) {
     resetPlaybackState();
@@ -1110,6 +1540,30 @@ export async function handleContextMenuClick(info, tab) {
       action: 'read-selection',
       text: selection,
     });
+    return { ok: delivered, delivered };
+  }
+
+  if (id === MENU_IDS.EXPORT_SELECTION) {
+    const selection = typeof info?.selectionText === 'string' ? info.selectionText.trim() : '';
+    if (!selection) {
+      await showTabToast(tabId, 'Chưa có đoạn văn bản nào được chọn.', 4000);
+      return { ok: false, code: 'NO_SELECTION' };
+    }
+    // The content script runs the export pipeline (same path as the popup
+    // button): origin/limits/toasts stay in one place. `all_frames: true` means
+    // every iframe runs content.js, so target the exact frame that was clicked
+    // (its selectionText) instead of broadcasting and racing every frame.
+    const frameId = Number.isInteger(info?.frameId) && info.frameId >= 0 ? info.frameId : 0;
+    const delivered = await sendToTab(
+      tabId,
+      {
+        target: TARGET.UI,
+        type: 'command',
+        action: 'export-selection',
+        text: selection,
+      },
+      { frameId },
+    );
     return { ok: delivered, delivered };
   }
 
@@ -1191,6 +1645,11 @@ async function handleNativeMessage(message) {
       };
     }
     case MSG.NATIVE_SPEAK: {
+      // The host has one synthesis slot: a new read cancels any running export
+      // (the new `speak` below supersedes the export job on the host).
+      if (exportJob) {
+        abortExport(exportJob, 'SUPERSEDED', 'Đã hủy xuất WAV vì có lệnh đọc mới.', { stopHost: false });
+      }
       if (!message.text || typeof message.text !== 'string') {
         return { ok: false, error: 'Không có văn bản để đọc' };
       }
@@ -1226,7 +1685,11 @@ async function handleNativeMessage(message) {
     }
     case MSG.NATIVE_STOP: {
       // `stop` cancels whatever the host is synthesising, so it is always safe
-      // (and always answered) even when the port is already gone.
+      // (and always answered) even when the port is already gone. A stop also
+      // cancels a running WAV export: the host slot is shared.
+      if (exportJob) {
+        abortExport(exportJob, 'CANCELLED', 'Đã hủy xuất WAV.', { stopHost: false });
+      }
       postHost({ type: 'stop', request_id: message.request_id || newRequestId() });
       if (message.request_id && message.request_id === native.activeRequest) native.activeRequest = null;
       return { ok: true };
@@ -1289,6 +1752,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.target !== TARGET.BACKGROUND) return false;
 
+  // WAV export (TEXT2SPEAK-19): the content script of a tab (ordinary sender)
+  // or an extension page may start it; anything else is refused.
+  if (message.type === EXPORT_MSG.START) {
+    if (!sender?.tab && !isExtensionPage(sender)) {
+      sendResponse({ ok: false, error: 'forbidden' });
+      return false;
+    }
+    startExport(message, sender)
+      .then((response) => sendResponse(response))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+
   // Audio disk-cache questions from the popup (TEXT2SPEAK-18): routed to
   // requestHostCache(), which asks the native host over its additive cache
   // protocol messages (`cache_stats` / `clear_cache`).
@@ -1347,6 +1823,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then((response) => sendResponse(response ?? { ok: true }))
       .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
     return true;
+  }
+
+  // A user stop (Esc / Dừng đọc) from a content script while a WAV export is
+  // running cancels the export too: playback was already stopped for it, so
+  // there is no active offscreen read left for this stop to reach.
+  if (message.type === MSG.STOP && exportJob) {
+    abortExport(exportJob, 'CANCELLED', 'Đã hủy xuất WAV.', { stopHost: true });
   }
 
   // Everything else is playback: the offscreen document owns it.
@@ -1434,6 +1917,15 @@ async function onAudioDocumentGone() {
       error: { code: 'HOST_CRASHED', message: 'Cửa sổ phát âm thanh đã đóng.' },
     });
     relayEvent({ type: 'engine', engine: 'system', reason: 'host-crash' });
+  }
+
+  // A WAV export only needs the service worker + native port: keep the host
+  // (and its loaded model) alive even when preload is off and the audio
+  // document was closed.
+  if (exportJob) {
+    audioKeepAliveRequested = false;
+    startHostProbe();
+    return;
   }
 
   const keepWarm =
