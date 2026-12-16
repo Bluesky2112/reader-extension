@@ -760,8 +760,12 @@ test('content.js selection normalisation keeps punctuation and paragraph newline
 test('popup renders the host voice catalogue, the preload switch and three engine modes', () => {
   const html = read('popup.html');
 
-  // Engine modes come from lib/constants.js; the select is the only <option> list.
-  const options = [...html.matchAll(/<option\s+value=["']([^"']+)["']/gu)].map((match) => match[1]);
+  // Engine modes come from lib/constants.js; the engine select offers exactly ENGINES.
+  const engineSelect = html.match(/<select[^>]*id=["']engineSelect["'][^>]*>([\s\S]*?)<\/select>/u);
+  assert.ok(engineSelect, 'popup.html must have #engineSelect');
+  const options = [...engineSelect[1].matchAll(/<option\s+value=["']([^"']+)["']/gu)].map(
+    (match) => match[1],
+  );
   assert.deepEqual(options, ENGINES, 'popup must offer exactly auto|native|system');
 
   const preload = html.match(/<input[^>]*id=["']preloadToggle["'][^>]*>/u)?.[0];

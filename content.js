@@ -582,6 +582,119 @@
     }
     return false;
   }
+
+  // Click-to-read / read-from-cursor helpers (TEXT2SPEAK-21). Mirrors
+  // lib/article.js; content scripts cannot import ES modules, tests pin parity.
+  function findSegmentIndexForNode(segments, node) {
+    if (!Array.isArray(segments) || !node) return -1;
+    let current = node.nodeType === 1 ? node : node.parentNode || null;
+    while (current) {
+      for (let index = 0; index < segments.length; index += 1) {
+        const element = segments[index] && segments[index].element;
+        if (!element) continue;
+        if (element === current) return index;
+        if (typeof element.contains === 'function') {
+          try {
+            if (element.contains(current)) return index;
+          } catch {
+            // ignore a foreign node
+          }
+        }
+      }
+      current = current.parentNode || null;
+    }
+    return -1;
+  }
+
+  function caretPositionAtPoint(doc, x, y) {
+    if (!doc) return null;
+    const px = Number(x);
+    const py = Number(y);
+    if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+    try {
+      if (typeof doc.caretRangeFromPoint === 'function') {
+        const range = doc.caretRangeFromPoint(px, py);
+        if (range && range.startContainer) {
+          return { node: range.startContainer, offset: Number(range.startOffset) || 0 };
+        }
+      }
+      if (typeof doc.caretPositionFromPoint === 'function') {
+        const position = doc.caretPositionFromPoint(px, py);
+        if (position && position.offsetNode) {
+          return { node: position.offsetNode, offset: Number(position.offset) || 0 };
+        }
+      }
+    } catch {
+      // ignore unsupported/out-of-viewport coordinates
+    }
+    return null;
+  }
+
+  function findSegmentIndexForPosition(segments, position, doc) {
+    if (!Array.isArray(segments) || !position || !position.node) return -1;
+    const byNode = findSegmentIndexForNode(segments, position.node);
+    if (byNode >= 0) return byNode;
+    if (!doc || typeof doc.createRange !== 'function') return -1;
+    try {
+      const point = doc.createRange();
+      point.setStart(position.node, Number(position.offset) || 0);
+      point.collapse(true);
+      for (let index = 0; index < segments.length; index += 1) {
+        const range = createSegmentRange(doc, segments[index]);
+        if (!range) continue;
+        if (typeof range.isPointInRange === 'function') {
+          if (range.isPointInRange(position.node, Number(position.offset) || 0)) return index;
+          continue;
+        }
+        if (typeof point.compareBoundaryPoints === 'function' && typeof range.compareBoundaryPoints === 'function') {
+          if (point.compareBoundaryPoints(0, range) >= 0 && point.compareBoundaryPoints(3, range) <= 0) {
+            return index;
+          }
+        }
+      }
+    } catch {
+      // ignore malformed ranges
+    }
+    return -1;
+  }
+
+  function selectionStartPosition(win) {
+    try {
+      const selection = win && typeof win.getSelection === 'function' ? win.getSelection() : null;
+      if (!selection || !selection.rangeCount) return null;
+      const range = typeof selection.getRangeAt === 'function' ? selection.getRangeAt(0) : null;
+      const node = range ? range.startContainer : selection.anchorNode;
+      const offset = range ? range.startOffset : selection.anchorOffset;
+      if (!node) return null;
+      return { node, offset: Number(offset) || 0 };
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveCursorSegmentIndex(segments, options = {}) {
+    if (!Array.isArray(segments) || segments.length === 0) return -1;
+    const doc = options.doc || (typeof document !== 'undefined' ? document : null);
+    const win = options.win || (typeof window !== 'undefined' ? window : null);
+    if (options.target) {
+      const fromTarget = findSegmentIndexForNode(segments, options.target);
+      if (fromTarget >= 0) return fromTarget;
+    }
+    const pointer = options.pointer;
+    if (pointer && Number.isFinite(Number(pointer.x)) && Number.isFinite(Number(pointer.y))) {
+      const atPoint = caretPositionAtPoint(doc, pointer.x, pointer.y);
+      if (atPoint) {
+        const fromPoint = findSegmentIndexForPosition(segments, atPoint, doc);
+        if (fromPoint >= 0) return fromPoint;
+      }
+    }
+    const selection = selectionStartPosition(win);
+    if (selection) {
+      const fromSelection = findSegmentIndexForPosition(segments, selection, doc);
+      if (fromSelection >= 0) return fromSelection;
+    }
+    return -1;
+  }
   // [article-helpers:end]
 
   // On an extension reload Chrome does not re-run content scripts in existing
@@ -601,6 +714,9 @@
   let toastTimer = 0;
   let repinTimer = 0;
   let speaking = false;
+  // Last click/cursor coordinates inside the page (TEXT2SPEAK-21), used by
+  // "Đọc từ con trỏ" to resolve the caret via caretRangeFromPoint.
+  let lastPointer = { x: NaN, y: NaN };
   // 'idle' | 'playing' | 'paused' - mirrors the offscreen playback state.
   let playbackState = 'idle';
   // Settings are cached at load and kept in sync, so the `mouseup` hot path needs
@@ -1094,7 +1210,7 @@
     speakPageSegment();
   }
 
-  function startPageReading(mode = 'start') {
+  function startPageReading(mode = 'start', startIndex = null) {
     endPageSession();
     const seq = pageSessionSeq;
     let extracted;
@@ -1111,9 +1227,12 @@
     const url = normalizePageUrl(location.href);
     const begin = (startIndex) => {
       if (seq !== pageSessionSeq) return;
+      const total = extracted.segments.length;
+      const wanted = Number(startIndex);
+      const safeIndex = Number.isInteger(wanted) && wanted >= 0 && wanted < total ? wanted : 0;
       pageSession = {
         segments: extracted.segments,
-        index: startIndex,
+        index: safeIndex,
         url,
       };
       speaking = true;
@@ -1134,7 +1253,60 @@
         .catch(() => begin(0));
       return;
     }
+    if (mode === 'start' && Number.isInteger(Number(startIndex)) && startIndex !== null) {
+      begin(Number(startIndex));
+      return;
+    }
     begin(0);
+  }
+
+  // Jump the active page read to another extracted segment. Offscreen's
+  // handleSpeak silently cancels the previous utterance and bumping the
+  // session makes stale callbacks no-ops; speakPageSegment() clears/replaces
+  // the highlight and persists the new saved position.
+  function jumpToPageSegment(index) {
+    const session = pageSession;
+    if (!session || !speaking) return false;
+    const total = session.segments.length;
+    const target = Number(index);
+    if (!Number.isInteger(target) || target < 0 || target >= total) return false;
+    session.index = target;
+    dismissReadButton();
+    dismissToast();
+    speakPageSegment();
+    return true;
+  }
+
+  // "Đọc từ con trỏ": read from the caret/selection position in the page.
+  // Falls back to the currently selected text when the cursor is outside the
+  // extracted article content.
+  function readFromCursor() {
+    let extracted;
+    try {
+      extracted = extractMainContent(document);
+    } catch (error) {
+      showToast(`Không đọc được nội dung trang: ${error?.message || error}`, 5000);
+      return false;
+    }
+    const segments = extracted && Array.isArray(extracted.segments) ? extracted.segments : [];
+    if (segments.length) {
+      const index = resolveCursorSegmentIndex(segments, {
+        doc: document,
+        win: window,
+        pointer: lastPointer,
+      });
+      if (index >= 0) {
+        startPageReading('start', index);
+        return true;
+      }
+    }
+    const fallback = selectedText();
+    if (fallback) {
+      startReading(fallback);
+      return true;
+    }
+    showToast('Không tìm thấy vị trí con trỏ trong nội dung trang - hãy click vào đoạn văn hoặc bôi đen văn bản.', 5000);
+    return false;
   }
 
   function startReading(text) {
@@ -1189,7 +1361,50 @@
   // Event wiring
   // ---------------------------------------------------------------------------
 
+  function rememberPointer(event) {
+    const x = Number(event?.clientX);
+    const y = Number(event?.clientY);
+    if (Number.isFinite(x) && Number.isFinite(y)) lastPointer = { x, y };
+  }
+
+  const INTERACTIVE_CLICK_TAGS = [
+    'a', 'button', 'input', 'select', 'textarea', 'label', 'summary', 'details', 'video', 'audio',
+  ];
+
+  // In reading mode a click on a paragraph jumps the read there, but links and
+  // form controls keep their normal behaviour so navigation still works.
+  function isInteractiveClickTarget(target) {
+    let node = target && target.nodeType === 1 ? target : target && target.parentNode;
+    while (node && node.nodeType === 1) {
+      if (INTERACTIVE_CLICK_TAGS.includes(domTagName(node))) return true;
+      if (node.isContentEditable === true || elementAttr(node, 'contenteditable') === 'true') return true;
+      node = node.parentNode || null;
+    }
+    return false;
+  }
+
+  // "Đọc từ đây": only while a page read is active. Outside reading mode this
+  // listener does nothing, so ordinary page clicks are untouched.
+  function onPageClick(event) {
+    const session = pageSession;
+    if (!session || !speaking) return;
+    if (isOwnElement(event.target)) return;
+    if (isInteractiveClickTarget(event.target)) return;
+    const index = resolveCursorSegmentIndex(session.segments, {
+      doc: document,
+      win: window,
+      target: event.target,
+      pointer: { x: event.clientX, y: event.clientY },
+    });
+    if (index < 0) return;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    if (typeof event.stopPropagation === 'function') event.stopPropagation();
+    if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+    jumpToPageSegment(index);
+  }
+
   function onMouseUp(event) {
+    rememberPointer(event);
     if (isOwnElement(event.target)) return;
 
     const text = selectedText();
@@ -1216,6 +1431,7 @@
   }
 
   function onMouseDown(event) {
+    rememberPointer(event);
     if (!isOwnElement(event.target)) dismissReadButton();
   }
 
@@ -1235,6 +1451,7 @@
   listen(document, 'mouseup', onMouseUp, true);
   listen(document, 'keyup', onKeyUp, true);
   listen(document, 'mousedown', onMouseDown, true);
+  listen(document, 'click', onPageClick, true);
   listen(document, 'keydown', onKeyDown, true);
   listen(document, 'selectionchange', onSelectionChange);
   listen(window, 'scroll', onScroll, { passive: true });
@@ -1275,6 +1492,12 @@
       // Only the top frame extracts and reads the page; iframes stay quiet.
       if (typeof window !== 'undefined' && window.top && window.top !== window) return;
       startPageReading(message.mode === 'resume' ? 'resume' : 'start');
+      return;
+    }
+    if (action === 'read-from-cursor') {
+      // Only the top frame resolves the caret/selection; iframes stay quiet.
+      if (typeof window !== 'undefined' && window.top && window.top !== window) return;
+      readFromCursor();
       return;
     }
     if (action === 'export-selection') {

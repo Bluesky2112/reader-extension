@@ -15,8 +15,11 @@ import {
   PAUSE_DEFAULTS,
   TARGET,
   clampPause,
+  clampPopupFontSize,
   clampRate,
   evaluateHostVersion,
+  popupThemeOrDefault,
+  resolvePopupTheme,
 } from './lib/constants.js';
 import {
   SETTINGS_EXPORT_FILENAME,
@@ -58,6 +61,9 @@ const cleanTextToggle = $('cleanTextToggle');
 const cleanTextHint = $('cleanTextHint');
 const cleanAbbreviationsToggle = $('cleanAbbreviationsToggle');
 const cleanAbbreviationsHint = $('cleanAbbreviationsHint');
+const popupFontSizeSlider = $('popupFontSize');
+const popupFontSizeLabel = $('valPopupFontSize');
+const popupThemeSelect = $('popupTheme');
 
 const commaPauseSlider = $('commaPause');
 const commaPauseLabel = $('valComma');
@@ -358,6 +364,30 @@ function renderPauseSliders(next = settings) {
   renderPauseSlider(newlinePauseSlider, newlinePauseLabel, next.newlinePauseMs, 'newlinePauseMs');
 }
 
+// Shared popup appearance (TEXT2SPEAK-21): font size 12-20px + light/dark/auto
+// theme. The theme also applies to this options page ('auto' follows
+// prefers-color-scheme); the popup reads the same chrome.storage.sync keys.
+function systemPrefersDark() {
+  try {
+    return (
+      typeof globalThis.matchMedia === 'function' &&
+      globalThis.matchMedia('(prefers-color-scheme: dark)').matches === true
+    );
+  } catch {
+    return false;
+  }
+}
+
+function applyOptionsAppearance(next = settings) {
+  const size = clampPopupFontSize(next.popupFontSize);
+  const theme = popupThemeOrDefault(next.popupTheme);
+  const root = document.documentElement;
+  if (root) root.dataset.theme = resolvePopupTheme(theme, systemPrefersDark());
+  if (popupFontSizeSlider) popupFontSizeSlider.value = String(size);
+  if (popupFontSizeLabel) popupFontSizeLabel.textContent = String(size);
+  if (popupThemeSelect) popupThemeSelect.value = theme;
+}
+
 function renderAllSettings() {
   const current = settingsFromStorage(settings);
   settings = current;
@@ -372,6 +402,7 @@ function renderAllSettings() {
   cleanAbbreviationsToggle.checked = current.cleanAbbreviations;
   renderPauseSliders(current);
   smoothCommaToggle.checked = current.smoothComma;
+  applyOptionsAppearance(current);
 
   populateVoices(current.voiceId);
   populateSystemVoices(current.systemVoiceName);
@@ -813,6 +844,29 @@ async function clearAudioCache() {
     chrome.storage.sync.set({ smoothComma: smoothCommaToggle.checked });
     renderSettingHints();
   });
+
+  popupFontSizeSlider.addEventListener('input', () => {
+    const popupFontSize = clampPopupFontSize(popupFontSizeSlider.value);
+    settings.popupFontSize = popupFontSize;
+    applyOptionsAppearance(settings);
+    chrome.storage.sync.set({ popupFontSize });
+  });
+
+  popupThemeSelect.addEventListener('change', () => {
+    const popupTheme = popupThemeOrDefault(popupThemeSelect.value);
+    settings.popupTheme = popupTheme;
+    applyOptionsAppearance(settings);
+    chrome.storage.sync.set({ popupTheme });
+  });
+
+  try {
+    const colorScheme = globalThis.matchMedia?.('(prefers-color-scheme: dark)');
+    colorScheme?.addEventListener?.('change', () => {
+      if (popupThemeOrDefault(settings.popupTheme) === 'auto') applyOptionsAppearance(settings);
+    });
+  } catch {
+    // ignore browsers without matchMedia events
+  }
 
   dictionaryMode.addEventListener('change', () => {
     dictionaryWholeWord.disabled = dictionaryMode.value === 'regex';

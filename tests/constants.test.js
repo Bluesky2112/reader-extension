@@ -126,6 +126,8 @@ test('DEFAULTS: the documented settings shape', () => {
     'engine',
     'isEnabled',
     'normalizeSpeech',
+    'popupFontSize',
+    'popupTheme',
     'preload',
     'rate',
     'speechDictionary',
