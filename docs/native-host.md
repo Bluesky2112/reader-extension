@@ -31,9 +31,19 @@ content.js  →  background.js  →  offscreen.js (AudioContext + hàng đợi)
   native module lần đầu bên trong worker thread.
 - Host tự cắt câu tại dấu câu/xuống dòng (không cắt theo số ký tự, nên câu dài
   không dấu vẫn đọc liền mạch), giữ nguyên dấu câu và chèn khoảng lặng thật vào
-  PCM: phẩy/mệnh đề 150 ms, kết câu 420 ms, hết đoạn 600 ms. Mỗi khung audio giữ
+  PCM: mặc định phẩy/mệnh đề 150 ms, kết câu 420 ms, hết đoạn 600 ms. Mỗi khung audio giữ
   dưới **800 000 ký tự base64** (Chrome giới hạn 1 MB/khung); câu quá dài được
   chia PCM thành nhiều khung liên tiếp (không tổng hợp lại).
+- **Tùy chọn pause + đọc mượt (`options` trong frame `speak`)**: extension gửi
+  `commaPauseMs` (0–400, mặc định 150), `sentencePauseMs` (200–800, mặc định 420),
+  `newlinePauseMs` (200–1000, mặc định 600) và `smoothComma` (bool, mặc định `false`).
+  Host validate/clamp (`tts_engine.parse_options`); thiếu field hoặc field sai kiểu
+  ⇒ giữ mặc định (tương thích ngược với extension cũ). `smoothComma: true` gộp các
+  mệnh đề ngắn ngăn bởi `, ; : — –` vào **cùng một lần gọi model** khi tổng độ dài
+  ≤ **160 ký tự** (giữ nguyên dấu câu thật để model ngữ điệu), không gộp qua
+  `. ! ? …` hay xuống dòng. Popup có 3 slider + checkbox **Đọc mượt**; đổi có hiệu
+  lực từ lần đọc kế tiếp. Giọng hệ điều hành (OS fallback) **không** hỗ trợ pause
+  tùy chỉnh/đọc mượt (API `speechSynthesis` không có điều khiển khoảng lặng).
 - Guard phía host: **120 s cho lần nạp model** (tự thoát để trình duyệt spawn tiến
   trình mới) và **120 s/câu** khi tổng hợp (`TIMEOUT`).
 - Không có host / host lỗi ⇒ extension đọc bằng giọng hệ điều hành và báo lý do
@@ -124,12 +134,16 @@ Log phải có `prewarm imports ok`, `host start`, `model load ok … sr=48000` 
 - RAM: host giữ model trong tiến trình riêng (**~600–900 MB** khi ấm). Tắt
   "Nạp sẵn VieNeu khi mở trình duyệt" trong popup nếu cần trả RAM; lần đọc đầu sau
   đó sẽ chậm thêm vài giây.
-- Ngắt nghỉ: host chủ ý tách mệnh đề tại `, ; : — –` (+150 ms) vì đó là pause ở dấu câu
-  thật; trong mỗi đoạn, `tts_engine.infer_max_chars()` đủ rộng để normalize số/ngày/từ viết
-  tắt của VieNeu không làm thư viện tự chia chunk và chèn `.`/silence ở chỗ không có dấu
-  câu. **Giới hạn VieNeu:** `10/2025` bị normalize đọc thành "mười năm hai nghìn không trăm
-  hai mươi lăm"; muốn đọc đúng ngày tháng, viết "tháng 10 năm 2025" trong text trước khi gửi
-  host (host không sửa text).
+- Ngắt nghỉ: mặc định host chủ ý tách mệnh đề tại `, ; : — –` (+150 ms) vì đó là pause ở
+  dấu câu thật, nhưng người dùng chỉnh được 3 mức pause và bật **Đọc mượt** trong popup
+  (xem mục `options` ở trên; host clamp lại và log `comma_ms`/`sentence_ms`/`newline_ms`/
+  `smooth`). Khi bật `smoothComma`, các mệnh đề ngắn được gộp chung một lần gọi model
+  (giữ dấu câu, ngưỡng 160 ký tự) để giữ ngữ điệu liền mạch; không gộp qua `. ! ? …` hay
+  xuống dòng. Trong mỗi đoạn, `tts_engine.infer_max_chars()` đủ rộng để normalize
+  số/ngày/từ viết tắt của VieNeu không làm thư viện tự chia chunk và chèn `.`/silence ở
+  chỗ không có dấu câu. **Giới hạn VieNeu:** `10/2025` bị normalize đọc thành "mười năm
+  hai nghìn không trăm hai mươi lăm"; muốn đọc đúng ngày tháng, viết "tháng 10 năm 2025"
+  trong text trước khi gửi host (host không sửa text).
 - **Chuẩn hóa trước khi gửi host**: extension (`offscreen.js` → `lib/speech-rules.js`) đã áp
   dụng từ điển phát âm tùy chỉnh rồi chuẩn hóa built-in (`10/2025` → "tháng mười năm hai nghìn
   không trăm hai mươi lăm", `10/12/2025` → "ngày mười tháng mười hai năm ...", `14:30` → "mười

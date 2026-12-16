@@ -30,13 +30,18 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
   document (`offscreen=0`) nhưng host/model **vẫn sống** (không `stdin EOF`, không nạp lại); lần đọc
   kế tiếp có `first_frame` **0,66–0,91 s** (0,25–0,85 s ở các E2E run trước) thay vì 1,4–3,0 s.
   Tắt preload thì host nhận EOF ngay, không tự spawn lại, và lần đọc sau nạp nguội.
-- **Ngắt nghỉ đúng dấu câu**: host chèn khoảng lặng thật vào PCM — phẩy/mệnh đề 150 ms,
-  kết câu 420 ms, hết đoạn 600 ms — và vẫn giữ nguyên dấu câu cho model. Tách mệnh đề tại
-  `, ; : — –` là chủ ý (pause ở dấu câu thật); trong mỗi đoạn `infer_max_chars()` đủ rộng để
-  VieNeu không tự chia chunk sau normalize (số/ngày/từ viết tắt) và chèn `.`/silence ở chỗ
-  không có dấu câu. *Lưu ý giới hạn VieNeu:* `10/2025` bị đọc thành "mười năm hai nghìn
-  không trăm hai mươi lăm" — muốn đúng ngày tháng, viết "tháng 10 năm 2025" trong văn bản.
-  Extension đã chuẩn hóa sẵn ngày/giờ/%/số thập phân trước khi gửi engine (xem mục
+- **Ngắt nghỉ đúng dấu câu & đọc mượt**: host chèn khoảng lặng thật vào PCM — mặc định
+  phẩy/mệnh đề 150 ms, kết câu 420 ms, hết đoạn 600 ms — và vẫn giữ nguyên dấu câu cho
+  model. Popup có 3 slider chỉnh độ dài pause (phẩy 0–400 ms, kết câu 200–800 ms, xuống
+  dòng 200–1000 ms) và checkbox **Đọc mượt** (`smoothComma`): gộp các mệnh đề ngắn ngăn bởi
+  `, ; : — –` vào cùng một lần gọi model khi tổng ≤ 160 ký tự (giữ nguyên dấu câu; không
+  gộp qua `. ! ? …` hay xuống dòng). Tùy chọn đi trong `options` của frame `speak`
+  (`commaPauseMs`, `sentencePauseMs`, `newlinePauseMs`, `smoothComma`) và được host
+  validate/clamp; thiếu field thì giữ mặc định nên tương thích ngược. Chi tiết:
+  [Ngắt nghỉ & đọc mượt](#ngắt-nghỉ--đọc-mượt-tùy-chỉnh). *Lưu ý giới hạn VieNeu:*
+  `10/2025` bị đọc thành "mười năm hai nghìn không trăm hai mươi lăm" — muốn đúng ngày
+  tháng, viết "tháng 10 năm 2025" trong văn bản. Extension đã chuẩn hóa sẵn ngày/giờ/%/số
+  thập phân trước khi gửi engine (xem mục
   [Chuẩn hóa tiếng Việt & từ điển phát âm](#chuẩn-hóa-tiếng-việt--từ-điển-phát-âm)).
 - **Chuẩn hóa tiếng Việt & từ điển phát âm**: trước khi gửi engine, text được áp dụng **từ điển
   phát âm tùy chỉnh** (tên riêng/viết tắt) rồi **chuẩn hóa built-in** (ngày tháng, giờ, `%`, số
@@ -84,6 +89,26 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
 - **Đồng bộ trạng thái**: offscreen phát event `playback` (`idle`/`playing`/`paused`, engine,
   rate, giọng, `tabId`); content cập nhật nhãn nút nổi, popup hiển thị trạng thái
   Đang đọc/Tạm dừng/Chưa đọc và đồng bộ slider tốc độ. Watchdog 35 s không chạy khi tạm dừng.
+
+## Ngắt nghỉ & đọc mượt (tùy chỉnh)
+
+- **Popup → card *Ngắt nghỉ & đọc mượt (VieNeu)***: 3 slider lưu trong
+  `chrome.storage.sync` (`commaPauseMs` 0–400 ms, mặc định **150**; `sentencePauseMs`
+  200–800 ms, mặc định **420**; `newlinePauseMs` 200–1000 ms, mặc định **600**) và
+  checkbox **Đọc mượt** (`smoothComma`, mặc định **tắt**). Mặc định giữ đúng hành vi cũ.
+- **Protocol `speak` tương thích ngược**: offscreen gửi `options` (cùng tên field) trong
+  `NATIVE_SPEAK`; background chuyển tiếp trong frame `speak`; `host.py` +
+  `tts_engine.parse_options()` validate/clamp và áp dụng khi chia câu. Field thiếu hoặc
+  sai kiểu ⇒ dùng mặc định (extension cũ vẫn đọc bình thường).
+- **`smoothComma`**: các mệnh đề ngắn ngăn bởi `, ; : — –` được gộp vào **cùng một lần gọi
+  model** khi tổng độ dài ≤ **160 ký tự**, giữ nguyên dấu câu thật cho ngữ điệu; **không**
+  gộp qua `. ! ? …` hay xuống dòng. Câu ví dụ ngày/số: `Hôm nay 10/12/2025, lúc 14:30,
+  nhiệt độ 6,5 độ.` (các dấu phẩy trong `6,5` không phải ranh giới vì không có khoảng
+  trắng theo sau) được gộp thành một đoạn đọc liền mạch.
+- **Hiệu lực**: thay đổi áp dụng từ **lần đọc kế tiếp** (job host đang chạy giữ options cũ).
+  Slider bị clamp cả ở popup (`lib/constants.js`) lẫn host.
+- **OS fallback**: giọng hệ điều hành (`speechSynthesis`) **không hỗ trợ** pause tùy chỉnh
+  hay đọc mượt — các tùy chọn này chỉ áp dụng cho giọng VieNeu (native); popup ghi rõ điều đó.
 
 ## Chuẩn hóa tiếng Việt & từ điển phát âm
 
