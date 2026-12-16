@@ -19,6 +19,7 @@ import {
   DEFAULTS,
   ENGINES,
   MSG,
+  PLAYBACK_MSG,
   SPEAK_WATCHDOG_MS,
   TARGET,
   clampRate,
@@ -771,4 +772,224 @@ test('package.json exposes the real-Edge E2E gate and it stays dependency-free',
   assert.match(e2e, /--load-extension/u, 'the E2E loads the unpacked extension');
   assert.match(e2e, /Input\.dispatchMouseEvent/u, 'the E2E clicks with trusted CDP input events');
   assert.match(e2e, /chrome\.runtime\.connectNative|connectNative/u, 'the E2E must diagnose the offscreen native-port risk');
+});
+
+// ---------------------------------------------------------------------------
+// playback controls: pause/resume + live rate/voice + floating controls
+// ---------------------------------------------------------------------------
+
+test('content.js wires the floating pause/stop controls with literal playback messages', () => {
+  const source = read('content.js');
+  const quoted = (value) => new RegExp(`['"\`]${value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}['"\`]`, 'u');
+
+  // Content scripts cannot import ES modules, so they repeat the PLAYBACK_MSG
+  // literals; this guards them against drift just like the MSG literals.
+  for (const value of [PLAYBACK_MSG.PAUSE, PLAYBACK_MSG.RESUME]) {
+    assert.match(source, quoted(value), `content.js must use the literal '${value}'`);
+  }
+
+  for (const id of ['fb-reader-controls', 'fb-reader-pause', 'fb-reader-stop']) {
+    assert.match(source, quoted(id), `content.js must pin the floating control id '${id}'`);
+  }
+
+  assert.match(
+    source,
+    /playbackState\s*===\s*'paused'\s*\?\s*'[^']*Tiếp tục'\s*:\s*'[^']*Tạm dừng'/u,
+    'the pause button label must flip between Tạm dừng and Tiếp tục from playbackState',
+  );
+  assert.match(source, /Tạm dừng/u, 'the pause control must be labelled Tạm dừng');
+  assert.match(source, /Tiếp tục/u, 'the paused control must switch to Tiếp tục');
+
+  assert.match(
+    source,
+    /event\.key\s*!==\s*'Escape'[\s\S]{0,200}stopReading\s*\(\s*\)/u,
+    'Esc must still call stopReading()',
+  );
+});
+
+test('content.js disables the watchdog while paused', () => {
+  const source = read('content.js');
+
+  assert.match(
+    source,
+    /if\s*\(\s*!speaking\s*\|\|\s*playbackState\s*===\s*'paused'\s*\)\s*return\s*;/u,
+    'armWatchdog() must return early while paused',
+  );
+  assert.match(
+    source,
+    /if\s*\(\s*playbackState\s*===\s*'paused'\s*\)\s*clearWatchdog\s*\(\s*\)/u,
+    'entering paused must clear the running watchdog',
+  );
+  assert.match(
+    source,
+    /if\s*\(\s*speaking\s*&&\s*playbackState\s*!==\s*'paused'\s*\)\s*armWatchdog\s*\(\s*\)/u,
+    'alive/engine pulses must not re-arm the watchdog while paused',
+  );
+  assert.match(
+    source,
+    /message\.type\s*===\s*'playback'[\s\S]{0,300}?applyPlaybackState\s*\(/u,
+    'content.js must apply playback events (which pause/resume the watchdog)',
+  );
+});
+
+test('background.js attaches settings to PLAYBACK_MSG.UPDATE and relays live rate/voice changes', () => {
+  const source = read('background.js');
+
+  const setLiteral = source.match(/NEEDS_SETTINGS\s*=\s*new\s+Set\(\s*\[([^\]]*)\]/u);
+  assert.ok(setLiteral, 'background.js must declare NEEDS_SETTINGS as a Set literal');
+  assert.match(
+    setLiteral[1],
+    /\bPLAYBACK_MSG\.UPDATE\b/u,
+    'NEEDS_SETTINGS must include PLAYBACK_MSG.UPDATE so updates carry a settings snapshot',
+  );
+
+  const listenerAt = source.indexOf('chrome.storage.onChanged.addListener');
+  assert.ok(listenerAt >= 0, 'background.js must listen to chrome.storage.onChanged');
+  const listener = source.slice(listenerAt);
+
+  assert.match(
+    listener,
+    /changes\.rate\s*\|\|\s*changes\.voiceId\s*\|\|\s*changes\.systemVoiceName/u,
+    'the storage listener must react to rate, voiceId and systemVoiceName',
+  );
+  assert.match(
+    listener,
+    /type:\s*PLAYBACK_MSG\.UPDATE/u,
+    'storage changes while reading must be forwarded as PLAYBACK_MSG.UPDATE',
+  );
+  assert.match(
+    listener,
+    /hasOffscreenDocument\s*\(/u,
+    'updates are only forwarded when the audio document exists',
+  );
+});
+
+test('offscreen.js handles pause/resume/update and cleans up both engines on stop', () => {
+  const source = read('offscreen.js');
+
+  for (const key of ['PAUSE', 'RESUME', 'UPDATE']) {
+    assert.match(
+      source,
+      new RegExp(`case\\s+PLAYBACK_MSG\\.${key}\\s*:`, 'u'),
+      `offscreen.js must handle PLAYBACK_MSG.${key}`,
+    );
+  }
+
+  assert.match(
+    source,
+    /import\s*\{[^}]*\bSystemSpeaker\b[^}]*\}\s*from\s*['"]\.\/lib\/playback\.js['"]/u,
+    'offscreen.js must import SystemSpeaker from lib/playback.js',
+  );
+  assert.match(source, /new\s+PlaybackController\s*\(/u, 'offscreen.js must own a PlaybackController');
+  assert.match(source, /new\s+SystemSpeaker\s*\(/u, 'offscreen.js must use SystemSpeaker for the OS voice');
+
+  // Native pause/resume freezes the AudioContext (directly or via the player's
+  // own pause()/resume(), which suspend/resume the context).
+  assert.match(source, /player\s*\.\s*pause\s*\(\s*\)/u, 'native pause must pause the player');
+  assert.match(source, /player\s*\.\s*resume\s*\(\s*\)/u, 'native resume must resume the player');
+  assert.match(
+    source,
+    /getAudioContext\(\)\s*\.\s*suspend\s*\(\s*\)/u,
+    'native pause must suspend the AudioContext',
+  );
+  assert.match(source, /context\s*\.\s*resume\s*\(\s*\)/u, 'native resume must resume the AudioContext');
+
+  // System pause/resume go through speechSynthesis.pause()/resume().
+  assert.match(source, /speechSynthesis\s*\.\s*pause\s*\(\s*\)/u, 'system pause must call speechSynthesis.pause');
+  assert.match(
+    source,
+    /speechSynthesis\s*\.\s*resume\s*\(\s*\)/u,
+    'system resume must call speechSynthesis.resume',
+  );
+
+  // Playback state events.
+  assert.match(source, /function\s+emitPlayback\s*\(/u, 'offscreen.js must define emitPlayback()');
+  assert.match(source, /emit\(\s*'playback'/u, "offscreen.js must emit 'playback' events");
+  const handlers = source.slice(
+    source.indexOf('function handlePause'),
+    source.indexOf('function cancelActive'),
+  );
+  assert.ok(handlers.length > 0, 'offscreen.js must define handlePause/handleResume/handleUpdate');
+  assert.ok(
+    (handlers.match(/emitPlayback\s*\(/gu) || []).length >= 3,
+    'pause, resume and update must each emit a playback state event',
+  );
+  assert.match(handlers, /active\.rate\s*=\s*rate/u, 'live rate updates must be stored on the active read');
+  assert.match(
+    handlers,
+    /active\.speaker\.update\(\s*\{\s*rate\s*,\s*voiceName\s*\}\s*\)/u,
+    'the OS speaker must receive the live rate/voice for the next utterance',
+  );
+
+  // Stop cleanup: both engines plus the state machine.
+  const cleanup = source.slice(source.indexOf('function cancelActive'), source.indexOf('function newPlayer'));
+  assert.ok(cleanup.length > 0, 'cancelActive() must sit between the control handlers and newPlayer()');
+  assert.match(cleanup, /active\.speaker\.stop\s*\(\s*\)/u, 'stop must stop the OS speaker');
+  assert.match(cleanup, /player\.stop\s*\(\s*\)/u, 'stop must stop the native player');
+  assert.match(cleanup, /speechSynthesis\s*\.\s*cancel\s*\(\s*\)/u, 'stop must cancel pending speech');
+  assert.match(cleanup, /playback\.stop\s*\(\s*\)/u, 'stop must reset the playback state machine');
+
+  // Status replies expose the live playback state alongside the engine.
+  const status = source.slice(source.indexOf('async function handleStatus'), source.indexOf('// Wiring'));
+  assert.ok(status.length > 0, 'offscreen.js must define handleStatus()');
+  assert.match(
+    status,
+    /active:\s*state\.active\s*\?[\s\S]{0,240}?state:\s*playback\.state/u,
+    'active status must include the playback state',
+  );
+});
+
+test('popup shows playback state, syncs the rate slider and handles playback events', () => {
+  const html = read('popup.html');
+  assert.match(html, /id=["']playbackStatus["']/u, 'popup.html must have #playbackStatus');
+  assert.match(html, /id=["']playbackDot["']/u, 'popup.html must have #playbackDot');
+
+  const source = read('popup.js');
+  assert.match(source, /\$\(\s*'playbackStatus'\s*\)/u, 'popup.js must bind #playbackStatus');
+  assert.match(source, /\$\(\s*'playbackDot'\s*\)/u, 'popup.js must bind #playbackDot');
+
+  // Live rate sync when settings change while the popup is open.
+  const storageAt = source.indexOf('chrome.storage.onChanged.addListener');
+  assert.ok(storageAt >= 0, 'popup.js must listen to chrome.storage.onChanged');
+  const listener = source.slice(storageAt);
+  assert.match(
+    listener,
+    /clampRate\s*\(\s*changes\.rate\.newValue\s*\)/u,
+    'the synced rate must be clamped by lib/constants.js',
+  );
+  assert.match(
+    listener,
+    /changes\.rate[\s\S]{0,400}rateSlider\.value\s*=\s*rate/u,
+    'storage rate changes must update the slider',
+  );
+
+  // Playback events drive the status line; terminal events reset it.
+  assert.match(source, /message\.type\s*===\s*'playback'/u, 'popup.js must handle playback events');
+  assert.match(
+    source,
+    /message\.type\s*===\s*'stopped'\s*\|\|\s*message\.type\s*===\s*'ended'\s*\|\|\s*message\.type\s*===\s*'error'/u,
+    'popup.js must handle stopped/ended/error events',
+  );
+  assert.match(source, /Tạm dừng/u, 'popup.js must render the paused state');
+  assert.match(source, /setPlayback\(\s*'idle'\s*\)/u, 'terminal events must reset the playback indicator');
+});
+
+test('README documents pause/resume and live rate/voice behavior per engine', () => {
+  const doc = read('README.md');
+
+  assert.match(doc, /Tạm dừng/u, 'README must document the pause control');
+  assert.match(doc, /Tiếp tục/u, 'README must document the resume control');
+  assert.match(doc, /suspend\s+`?AudioContext`?/u, 'native pause must be documented as AudioContext suspend');
+  assert.match(doc, /resume\s+`?AudioContext`?/u, 'native resume must be documented as AudioContext resume');
+  assert.match(doc, /speechSynthesis\.pause\(\)/u, 'system pause must be documented as speechSynthesis.pause()');
+  assert.match(doc, /speechSynthesis\.resume\(\)/u, 'system resume must be documented as speechSynthesis.resume()');
+  assert.match(doc, /tts\/update/u, 'the live update message must be documented');
+  assert.match(doc, /câu\/frame kế tiếp/u, 'native rate changes must apply to the next sentence/frame');
+  assert.match(doc, /utterance\/câu kế tiếp/u, 'system rate/voice changes must apply to the next utterance');
+  assert.match(doc, /lần đọc kế tiếp/u, 'native voice changes must apply to the next read');
+  assert.match(
+    doc,
+    /Watchdog[^\n]*không chạy khi tạm dừng/iu,
+    'README must document that the watchdog does not run while paused',
+  );
 });
