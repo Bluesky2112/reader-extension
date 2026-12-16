@@ -29,6 +29,7 @@ import {
 } from './lib/constants.js';
 import { PlaybackController, PLAYBACK_STATES, SpeechPlayer, SystemSpeaker } from './lib/playback.js';
 import { chunkForSpeech } from './lib/text.js';
+import { cleanText } from './lib/clean-text.js';
 import { prepareSpeechText } from './lib/speech-rules.js';
 import { PROTOCOL, normaliseVoices } from './lib/native.js';
 
@@ -762,11 +763,26 @@ async function handleSpeak(message) {
 
   if (!rawText) return { ok: false, error: 'Không có văn bản để đọc' };
 
-  // Shared pre-processing point for BOTH engines: the custom pronunciation
-  // dictionary first, then the built-in Vietnamese normalisation (unless
-  // `normalizeSpeech` is off). The settings snapshot is attached by the
-  // service worker; `DEFAULTS` supplies the fallbacks. Never log text here.
-  const text = prepareSpeechText(rawText, {
+  // Shared pre-processing point for BOTH engines:
+  //   1. cleanText() strips markdown/emoji/URL/e-mail (and expands the safe VN
+  //      abbreviation list) while keeping punctuation/newlines/numbers,
+  //   2. the custom pronunciation dictionary,
+  //   3. the built-in Vietnamese normalisation (unless `normalizeSpeech` is off).
+  // The settings snapshot is attached by the service worker; `DEFAULTS` supplies
+  // the fallbacks. Never log text here.
+  const cleaningOn = settings.cleanText !== false;
+  const abbreviationsOn = settings.cleanAbbreviations !== false;
+  const cleaned =
+    cleaningOn || abbreviationsOn
+      ? cleanText(rawText, {
+          markdown: cleaningOn,
+          emoji: cleaningOn,
+          removeUrls: cleaningOn,
+          removeEmails: cleaningOn,
+          abbreviations: abbreviationsOn,
+        })
+      : rawText;
+  const text = prepareSpeechText(cleaned, {
     dictionary: settings.speechDictionary,
     normalizeSpeech: settings.normalizeSpeech !== false,
   });

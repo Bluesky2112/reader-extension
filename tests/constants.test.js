@@ -121,6 +121,8 @@ test('ENGINES: exactly the three documented modes', () => {
 
 test('DEFAULTS: the documented settings shape', () => {
   assert.deepEqual(Object.keys(DEFAULTS).sort(), [
+    'cleanAbbreviations',
+    'cleanText',
     'engine',
     'isEnabled',
     'normalizeSpeech',
@@ -138,6 +140,8 @@ test('DEFAULTS: the documented settings shape', () => {
   assert.equal(DEFAULTS.systemVoiceName, '', 'an empty system voice means "pick a Vietnamese one"');
   assert.equal(DEFAULTS.preload, true, 'the model should be warm at browser start');
   assert.equal(DEFAULTS.normalizeSpeech, true, 'built-in Vietnamese normalisation is on by default');
+  assert.equal(DEFAULTS.cleanText, true, 'text cleaning (markdown/emoji/URL) is on by default');
+  assert.equal(DEFAULTS.cleanAbbreviations, true, 'Vietnamese abbreviation expansion is on by default');
   assert.deepEqual(DEFAULTS.speechDictionary, [], 'the custom dictionary starts empty');
 });
 

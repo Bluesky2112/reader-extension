@@ -39,6 +39,10 @@ const hostInfo = $('hostInfo');
 const docsLink = $('docsLink');
 const normalizeSpeechToggle = $('normalizeSpeechToggle');
 const normalizeSpeechHint = $('normalizeSpeechHint');
+const cleanTextToggle = $('cleanTextToggle');
+const cleanTextHint = $('cleanTextHint');
+const cleanAbbreviationsToggle = $('cleanAbbreviationsToggle');
+const cleanAbbreviationsHint = $('cleanAbbreviationsHint');
 const commaPauseSlider = $('commaPause');
 const commaPauseLabel = $('valComma');
 const sentencePauseSlider = $('sentencePause');
@@ -92,6 +96,18 @@ function renderNormalizeSpeechHint() {
   normalizeSpeechHint.textContent = normalizeSpeechToggle.checked
     ? 'Đang bật: ngày/tháng/năm (10/12/2025), giờ (14:30), % và số thập phân (6,5) được đổi thành chữ trước khi gửi engine.'
     : 'Đang tắt: text gửi engine nguyên văn (từ điển phát âm vẫn được áp dụng).';
+}
+
+function renderCleanTextHint() {
+  cleanTextHint.textContent = cleanTextToggle.checked
+    ? 'Đang bật: bỏ markdown, emoji, URL và email trước khi đọc; giữ dấu câu, xuống dòng và số (6,5; 3.14%; 2023).'
+    : 'Đang tắt: không bỏ markdown/emoji/URL/email; từ điển và chuẩn hóa vẫn áp dụng.';
+}
+
+function renderCleanAbbreviationsHint() {
+  cleanAbbreviationsHint.textContent = cleanAbbreviationsToggle.checked
+    ? 'Đang bật: mở rộng viết tắt an toàn (TP.HCM, VD, v.v.…); không đổi từ thường.'
+    : 'Đang tắt: giữ nguyên viết tắt trong văn bản.';
 }
 
 function renderPauseSlider(slider, label, value, key) {
@@ -407,6 +423,10 @@ async function clearPagePosition() {
   renderPreloadHint();
   normalizeSpeechToggle.checked = settings.normalizeSpeech !== false;
   renderNormalizeSpeechHint();
+  cleanTextToggle.checked = settings.cleanText !== false;
+  renderCleanTextHint();
+  cleanAbbreviationsToggle.checked = settings.cleanAbbreviations !== false;
+  renderCleanAbbreviationsHint();
   renderPauseSliders(settings);
   smoothCommaToggle.checked = settings.smoothComma === true;
   renderSmoothCommaHint();
@@ -473,6 +493,18 @@ rateSlider.addEventListener('input', () => {
 normalizeSpeechToggle.addEventListener('change', () => {
   chrome.storage.sync.set({ normalizeSpeech: normalizeSpeechToggle.checked });
   renderNormalizeSpeechHint();
+});
+
+cleanTextToggle.addEventListener('change', () => {
+  settings.cleanText = cleanTextToggle.checked;
+  chrome.storage.sync.set({ cleanText: cleanTextToggle.checked });
+  renderCleanTextHint();
+});
+
+cleanAbbreviationsToggle.addEventListener('change', () => {
+  settings.cleanAbbreviations = cleanAbbreviationsToggle.checked;
+  chrome.storage.sync.set({ cleanAbbreviations: cleanAbbreviationsToggle.checked });
+  renderCleanAbbreviationsHint();
 });
 
 commaPauseSlider.addEventListener('input', () => {
@@ -594,6 +626,16 @@ chrome.storage.onChanged.addListener((changes, area) => {
     normalizeSpeechToggle.checked = changes.normalizeSpeech.newValue !== false;
     settings.normalizeSpeech = normalizeSpeechToggle.checked;
     renderNormalizeSpeechHint();
+  }
+  if (changes.cleanText) {
+    cleanTextToggle.checked = changes.cleanText.newValue !== false;
+    settings.cleanText = cleanTextToggle.checked;
+    renderCleanTextHint();
+  }
+  if (changes.cleanAbbreviations) {
+    cleanAbbreviationsToggle.checked = changes.cleanAbbreviations.newValue !== false;
+    settings.cleanAbbreviations = cleanAbbreviationsToggle.checked;
+    renderCleanAbbreviationsHint();
   }
   if (changes.speechDictionary) {
     const normalized = normalizeSpeechDictionary(changes.speechDictionary.newValue);
