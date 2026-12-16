@@ -123,6 +123,28 @@
   </div>
   <div class="hint" id="normalizeSpeechHint"></div>
 
+  <div class="card" id="speechPauseCard">
+    <div class="shortcut-title">Ngắt nghỉ &amp; đọc mượt (VieNeu)</div>
+    <label class="field" for="commaPause">Pause dấu phẩy: <span class="value" id="valComma">150</span> ms</label>
+    <input type="range" id="commaPause" min="0" max="400" step="10" value="150">
+    <label class="field" for="sentencePause">Pause kết câu: <span class="value" id="valSentence">420</span> ms</label>
+    <input type="range" id="sentencePause" min="200" max="800" step="10" value="420">
+    <label class="field" for="newlinePause">Pause xuống dòng: <span class="value" id="valNewline">600</span> ms</label>
+    <input type="range" id="newlinePause" min="200" max="1000" step="10" value="600">
+    <div class="switch-row">
+      <span class="label" id="smoothCommaLabel">Đọc mượt (gộp mệnh đề ngắn)</span>
+      <label class="switch">
+        <input type="checkbox" id="smoothCommaToggle" aria-labelledby="smoothCommaLabel">
+        <span class="snap"></span>
+      </label>
+    </div>
+    <div class="hint" id="smoothCommaHint"></div>
+    <div class="hint">
+      Chỉ áp dụng cho giọng VieNeu (native); giọng hệ điều hành không hỗ trợ pause tùy chỉnh.
+      Thay đổi có hiệu lực từ lần đọc kế tiếp.
+    </div>
+  </div>
+
   <div class="card" id="dictionaryCard">
     <div class="shortcut-title">Từ điển phát âm</div>
     <div class="hint">

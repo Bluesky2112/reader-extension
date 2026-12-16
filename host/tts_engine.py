@@ -15,8 +15,10 @@ Design rules enforced here:
   resolves artifacts from that local cache. ``HF_HUB_OFFLINE=1`` is set as a
   belt-and-braces guard (the launcher sets it too).
 * **Punctuation is preserved** in the text handed to the model, and each
-  sentence is padded with real silence (``,;:—–`` 150 ms, ``.!?…`` 420 ms,
-  newline 600 ms) so the pause is audible across frame boundaries. Splitting a
+  sentence is padded with real silence (defaults: ``,;:—–`` 150 ms,
+  ``.!?…`` 420 ms, newline 600 ms; overridable per ``speak`` via ``options``,
+  clamped in :func:`parse_options`, including ``smoothComma`` merging short
+  clauses) so the pause is audible across frame boundaries. Splitting a
   clause at ``,;:—–`` into its own model call is intentional: those are real
   punctuation pauses (the composition then adds no other pause). Chunking only
   happens at real punctuation/newlines, never at a character count: a long
@@ -42,6 +44,7 @@ from __future__ import annotations
 import glob
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -65,10 +68,32 @@ _WAV_HEADER_ALLOWANCE = 256
 # this many samples (consecutive audio, no re-synthesis).
 _MAX_FRAME_SAMPLES = (_MAX_FRAME_WAV_BYTES - _WAV_HEADER_ALLOWANCE) // 2
 
-# Tail silence per punctuation class, in milliseconds.
+# Tail silence per punctuation class, in milliseconds (historical defaults).
 PAUSE_COMMA = 150
 PAUSE_STOP = 420
 PAUSE_NEWLINE = 600
+
+# User-configurable SPEAK options (TEXT2SPEAK-14). Missing/invalid fields fall
+# back to the historical defaults so an older extension keeps working.
+PAUSE_COMMA_MIN, PAUSE_COMMA_MAX = 0, 400
+PAUSE_STOP_MIN, PAUSE_STOP_MAX = 200, 800
+PAUSE_NEWLINE_MIN, PAUSE_NEWLINE_MAX = 200, 1000
+# smoothComma merges short clauses separated by , ; : — – into one model call
+# while the combined text stays at or below this many characters.
+SMOOTH_COMMA_MAX_CHARS = 160
+
+OPTION_DEFAULTS = {
+    "commaPauseMs": PAUSE_COMMA,
+    "sentencePauseMs": PAUSE_STOP,
+    "newlinePauseMs": PAUSE_NEWLINE,
+    "smoothComma": False,
+}
+
+_PAUSE_BOUNDS = {
+    "commaPauseMs": (PAUSE_COMMA_MIN, PAUSE_COMMA_MAX, PAUSE_COMMA),
+    "sentencePauseMs": (PAUSE_STOP_MIN, PAUSE_STOP_MAX, PAUSE_STOP),
+    "newlinePauseMs": (PAUSE_NEWLINE_MIN, PAUSE_NEWLINE_MAX, PAUSE_NEWLINE),
+}
 
 CACHE_ITEMS = 64
 CACHE_BYTES = 128 * 1024 * 1024
@@ -196,49 +221,122 @@ def normalize_text(text: str) -> str:
     return value.strip()
 
 
-def _pause_for(text: str, match: re.Match) -> int:
-    """Pause that the boundary `match` in `text` should produce."""
+def _clamp_pause(value, low: int, high: int, default: int) -> int:
+    """Clamp a numeric pause to its range; invalid/boolean input falls back."""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(number):
+        return default
+    return int(min(high, max(low, round(number))))
+
+
+def parse_options(raw: dict | None = None) -> dict:
+    """Validate/clamp a SPEAK ``options`` object, filling missing fields.
+
+    Backward compatible: unknown fields are ignored and any missing/invalid
+    field keeps the historical default.
+    """
+    source = raw if isinstance(raw, dict) else {}
+    options: dict = {}
+    for key, (low, high, default) in _PAUSE_BOUNDS.items():
+        options[key] = _clamp_pause(source.get(key), low, high, default)
+    smooth = source.get("smoothComma")
+    options["smoothComma"] = smooth if isinstance(smooth, bool) else OPTION_DEFAULTS["smoothComma"]
+    return options
+
+
+def _boundary_kind(text: str, match: re.Match) -> str | None:
+    """Classify the boundary `match` in `text`: newline / stop / close / None."""
     if "\n" in match.group(0):
-        return PAUSE_NEWLINE
+        return "newline"
     index = match.start() - 1
     if index < 0:
-        return 0
+        return None
     char = text[index]
     if char in STOP_PUNCT:
-        return PAUSE_STOP
+        return "stop"
     if char in CLOSE_PUNCT:
-        return PAUSE_COMMA
+        return "close"
+    return None
+
+
+def _pause_for_kind(kind: str | None, options: dict) -> int:
+    if kind == "newline":
+        return options["newlinePauseMs"]
+    if kind == "stop":
+        return options["sentencePauseMs"]
+    if kind == "close":
+        return options["commaPauseMs"]
     return 0
 
 
-def split_sentences(text: str) -> list[tuple[str, int]]:
+def _pause_for(text: str, match: re.Match, options: dict | None = None) -> int:
+    """Pause that the boundary `match` in `text` should produce."""
+    return _pause_for_kind(_boundary_kind(text, match), parse_options(options))
+
+
+def split_sentences(text: str, options: dict | None = None) -> list[tuple[str, int]]:
     """Split a passage into ``(sentence, tail_pause_ms)`` pairs.
 
     Boundaries are real punctuation only: after ``.!?…``, after ``,;:—–``, and
     at newlines. The punctuation stays inside the emitted text so the model can
     still use it for intonation. A clause boundary at ``,;:—–`` intentionally
-    produces its own model call plus a 150 ms tail pause: that is a real
+    produces its own model call plus a comma pause by default: that is a real
     punctuation pause. A long sentence with no punctuation is kept whole -
     splitting it at a character limit (formerly 90 chars) made the model restart
     mid-sentence with no audible justification. The transport frame size limit
     is handled in :meth:`TtsEngine.sentence_frames` by slicing the generated
     PCM, not the text.
+
+    ``options`` (see :func:`parse_options`) customises the pause lengths.
+    With ``smoothComma=True``, consecutive short clauses separated only by
+    ``,;:—–`` are merged into one segment (same model call, punctuation kept)
+    while the combined text is at most ``SMOOTH_COMMA_MAX_CHARS``. Clauses are
+    never merged across ``.!?…`` or newlines.
     """
+    opts = parse_options(options)
     normalized = normalize_text(text)
     if not normalized:
         return []
 
-    segments: list[tuple[str, int]] = []
+    clauses: list[tuple[str, int, str | None]] = []
     start = 0
     for match in _SENTENCE_BOUNDARY.finditer(normalized):
         segment = normalized[start:match.start()].strip()
         if segment:
-            segments.append((segment, _pause_for(normalized, match)))
+            kind = _boundary_kind(normalized, match)
+            clauses.append((segment, _pause_for_kind(kind, opts), kind))
         start = match.end()
     tail = normalized[start:].strip()
     if tail:
-        segments.append((tail, 0))
-    return segments
+        clauses.append((tail, 0, None))
+
+    if not opts["smoothComma"]:
+        return [(segment, pause) for segment, pause, _kind in clauses]
+
+    merged: list[tuple[str, int]] = []
+    current_text: str | None = None
+    current_pause = 0
+    current_kind: str | None = None
+    for segment, pause, kind in clauses:
+        if current_text is None:
+            current_text, current_pause, current_kind = segment, pause, kind
+            continue
+        candidate = current_text + " " + segment
+        if current_kind == "close" and len(candidate) <= SMOOTH_COMMA_MAX_CHARS:
+            current_text = candidate
+            current_pause = pause
+            current_kind = kind
+        else:
+            merged.append((current_text, current_pause))
+            current_text, current_pause, current_kind = segment, pause, kind
+    if current_text is not None:
+        merged.append((current_text, current_pause))
+    return merged
 
 
 def tail_pause_ms(text: str) -> int:
@@ -560,9 +658,9 @@ class TtsEngine:
         """WAV (PCM 16-bit mono 48 kHz) for `text`, padded with `pause_ms` of silence."""
         return self._encode_wav(self._pcm_with_pause(text, voice_id, pause_ms))
 
-    def frames(self, text: str, voice_id: str):
+    def frames(self, text: str, voice_id: str, options: dict | None = None):
         """Yield WAV frames for a whole request, one per sentence (size-guarded)."""
-        for sentence, pause in split_sentences(text):
+        for sentence, pause in split_sentences(text, options):
             yield from self.sentence_frames(sentence, pause, voice_id)
 
     def sentence_frames(self, sentence: str, pause: int, voice_id: str):

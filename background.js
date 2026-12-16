@@ -25,9 +25,11 @@ import {
   ENGINES,
   MENU_IDS,
   MSG,
+  PAUSE_DEFAULTS,
   PLAYBACK_MSG,
   TARGET,
   engineOrDefault,
+  speechOptionsFrom,
 } from './lib/constants.js';
 import {
   HOST_NAME,
@@ -91,7 +93,16 @@ const NATIVE_MESSAGES = new Set([
   MSG.NATIVE_WARM,
 ]);
 
-const readSettings = () => chrome.storage.sync.get(DEFAULTS);
+// Settings snapshot: the documented DEFAULTS plus the TEXT2SPEAK-14 pause
+// options (PAUSE_DEFAULTS). Both are stored in chrome.storage.sync; missing
+// keys fall back to the defaults so older stored settings stay compatible.
+const readSettings = async () => {
+  const [base, pauses] = await Promise.all([
+    chrome.storage.sync.get(DEFAULTS),
+    chrome.storage.sync.get(PAUSE_DEFAULTS),
+  ]);
+  return { ...base, ...pauses };
+};
 
 const newRequestId = () => globalThis.crypto?.randomUUID?.() || `r${Date.now()}${Math.random()}`;
 
@@ -1032,6 +1043,9 @@ async function handleNativeMessage(message) {
         text: message.text,
         voice_id: message.voice_id,
         speed: message.speed,
+        // Backward compatible: a caller without options yields the historical
+        // defaults; the host validates/clamps again on its side.
+        options: speechOptionsFrom(message.options),
       });
       if (!sent) {
         return { ok: false, error: native.lastError || 'Không gửi được yêu cầu tới bộ đọc VieNeu.' };

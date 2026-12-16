@@ -1,4 +1,12 @@
-import { DEFAULTS, DEFAULT_VOICE_ID, MSG, TARGET, clampRate } from './lib/constants.js';
+import {
+  DEFAULTS,
+  DEFAULT_VOICE_ID,
+  MSG,
+  PAUSE_DEFAULTS,
+  TARGET,
+  clampPause,
+  clampRate,
+} from './lib/constants.js';
 import {
   addSpeechRule,
   formatSpeechDictionary,
@@ -25,6 +33,14 @@ const hostInfo = $('hostInfo');
 const docsLink = $('docsLink');
 const normalizeSpeechToggle = $('normalizeSpeechToggle');
 const normalizeSpeechHint = $('normalizeSpeechHint');
+const commaPauseSlider = $('commaPause');
+const commaPauseLabel = $('valComma');
+const sentencePauseSlider = $('sentencePause');
+const sentencePauseLabel = $('valSentence');
+const newlinePauseSlider = $('newlinePause');
+const newlinePauseLabel = $('valNewline');
+const smoothCommaToggle = $('smoothCommaToggle');
+const smoothCommaHint = $('smoothCommaHint');
 const dictionaryText = $('dictionaryText');
 const dictionaryStatus = $('dictionaryStatus');
 const addDictionaryRuleButton = $('addDictionaryRule');
@@ -62,6 +78,24 @@ function renderNormalizeSpeechHint() {
   normalizeSpeechHint.textContent = normalizeSpeechToggle.checked
     ? 'Đang bật: ngày/tháng/năm (10/12/2025), giờ (14:30), % và số thập phân (6,5) được đổi thành chữ trước khi gửi engine.'
     : 'Đang tắt: text gửi engine nguyên văn (từ điển phát âm vẫn được áp dụng).';
+}
+
+function renderPauseSlider(slider, label, value, key) {
+  const clamped = clampPause(value, key);
+  slider.value = clamped;
+  label.textContent = String(clamped);
+}
+
+function renderPauseSliders(next = settings) {
+  renderPauseSlider(commaPauseSlider, commaPauseLabel, next.commaPauseMs, 'commaPauseMs');
+  renderPauseSlider(sentencePauseSlider, sentencePauseLabel, next.sentencePauseMs, 'sentencePauseMs');
+  renderPauseSlider(newlinePauseSlider, newlinePauseLabel, next.newlinePauseMs, 'newlinePauseMs');
+}
+
+function renderSmoothCommaHint() {
+  smoothCommaHint.textContent = smoothCommaToggle.checked
+    ? 'Đang bật: các mệnh đề ngắn ngăn bởi dấu phẩy/chấm phẩy/hai chấm/gạch ngang được gộp vào một lần đọc nếu tổng ≤ 160 ký tự, giữ nguyên dấu câu; không gộp qua dấu kết câu hay xuống dòng.'
+    : 'Đang tắt: tách từng mệnh đề tại phẩy/chấm phẩy/hai chấm/gạch ngang (hành vi cũ).';
 }
 
 function setDictionaryStatus(message, tone = '') {
@@ -259,6 +293,7 @@ function warmUp() {
 
 (async function init() {
   settings = { ...DEFAULTS, ...(await chrome.storage.sync.get(DEFAULTS)) };
+  settings = { ...settings, ...(await chrome.storage.sync.get(PAUSE_DEFAULTS)) };
 
   enableToggle.checked = settings.isEnabled;
   engineSelect.value = ['auto', 'native', 'system'].includes(settings.engine)
@@ -273,6 +308,9 @@ function warmUp() {
   renderPreloadHint();
   normalizeSpeechToggle.checked = settings.normalizeSpeech !== false;
   renderNormalizeSpeechHint();
+  renderPauseSliders(settings);
+  smoothCommaToggle.checked = settings.smoothComma === true;
+  renderSmoothCommaHint();
   renderDictionary(settings.speechDictionary);
   updateEngineHint();
   renderEngine();
@@ -319,6 +357,33 @@ rateSlider.addEventListener('input', () => {
 normalizeSpeechToggle.addEventListener('change', () => {
   chrome.storage.sync.set({ normalizeSpeech: normalizeSpeechToggle.checked });
   renderNormalizeSpeechHint();
+});
+
+commaPauseSlider.addEventListener('input', () => {
+  const commaPauseMs = clampPause(commaPauseSlider.value, 'commaPauseMs');
+  settings.commaPauseMs = commaPauseMs;
+  commaPauseLabel.textContent = String(commaPauseMs);
+  chrome.storage.sync.set({ commaPauseMs });
+});
+
+sentencePauseSlider.addEventListener('input', () => {
+  const sentencePauseMs = clampPause(sentencePauseSlider.value, 'sentencePauseMs');
+  settings.sentencePauseMs = sentencePauseMs;
+  sentencePauseLabel.textContent = String(sentencePauseMs);
+  chrome.storage.sync.set({ sentencePauseMs });
+});
+
+newlinePauseSlider.addEventListener('input', () => {
+  const newlinePauseMs = clampPause(newlinePauseSlider.value, 'newlinePauseMs');
+  settings.newlinePauseMs = newlinePauseMs;
+  newlinePauseLabel.textContent = String(newlinePauseMs);
+  chrome.storage.sync.set({ newlinePauseMs });
+});
+
+smoothCommaToggle.addEventListener('change', () => {
+  settings.smoothComma = smoothCommaToggle.checked;
+  chrome.storage.sync.set({ smoothComma: smoothCommaToggle.checked });
+  renderSmoothCommaHint();
 });
 
 dictionaryText.addEventListener('input', () => {
@@ -413,6 +478,28 @@ chrome.storage.onChanged.addListener((changes, area) => {
     if (!dictionaryDirty && document.activeElement !== dictionaryText) {
       renderDictionary(changes.speechDictionary.newValue);
     }
+  }
+  if (changes.commaPauseMs) {
+    settings.commaPauseMs = clampPause(changes.commaPauseMs.newValue, 'commaPauseMs');
+    renderPauseSlider(commaPauseSlider, commaPauseLabel, settings.commaPauseMs, 'commaPauseMs');
+  }
+  if (changes.sentencePauseMs) {
+    settings.sentencePauseMs = clampPause(changes.sentencePauseMs.newValue, 'sentencePauseMs');
+    renderPauseSlider(
+      sentencePauseSlider,
+      sentencePauseLabel,
+      settings.sentencePauseMs,
+      'sentencePauseMs',
+    );
+  }
+  if (changes.newlinePauseMs) {
+    settings.newlinePauseMs = clampPause(changes.newlinePauseMs.newValue, 'newlinePauseMs');
+    renderPauseSlider(newlinePauseSlider, newlinePauseLabel, settings.newlinePauseMs, 'newlinePauseMs');
+  }
+  if (changes.smoothComma) {
+    smoothCommaToggle.checked = changes.smoothComma.newValue === true;
+    settings.smoothComma = smoothCommaToggle.checked;
+    renderSmoothCommaHint();
   }
 });
 

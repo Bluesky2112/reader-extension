@@ -24,6 +24,7 @@ import {
   TARGET,
   clampRate,
   engineOrDefault,
+  speechOptionsFrom,
   voiceOrDefault,
 } from './lib/constants.js';
 import { PlaybackController, PLAYBACK_STATES, SpeechPlayer, SystemSpeaker } from './lib/playback.js';
@@ -476,6 +477,10 @@ function pickSystemVoice(voiceName) {
 /**
  * Read `active.text` with the operating-system voice. `reason` is echoed to the
  * page so content.js can explain why the neural voice was not used.
+ *
+ * OS fallback note: speechSynthesis exposes no pause/silence control, so the
+ * custom comma/sentence/newline pauses and `smoothComma` apply to the native
+ * VieNeu engine only; the OS voice keeps its default sentence chunking.
  */
 function startSystem(previous, reason) {
   const { id, text, rate, tabId, voiceName, mode, voiceId } = previous;
@@ -839,7 +844,9 @@ async function handleSpeak(message) {
   emitPlayback(active);
 
   // The worker posts this frame to the host port; the audio frames come back as
-  // NATIVE_FRAME messages handled by onHostMessage().
+  // NATIVE_FRAME messages handled by onHostMessage(). Pause/smooth options are
+  // sent per-request from the current settings snapshot (OS fallback voices do
+  // not support custom pauses - see startSystem()).
   const sent = await withTimeout(
     sendToBackground({
       type: MSG.NATIVE_SPEAK,
@@ -847,6 +854,7 @@ async function handleSpeak(message) {
       text,
       voice_id: voiceId,
       speed: rate,
+      options: speechOptionsFrom(settings),
     }),
     10_000,
     null,

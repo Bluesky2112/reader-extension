@@ -55,6 +55,7 @@ from tts_engine import (  # noqa: E402
     SAMPLE_RATE,
     TtsEngine,
     log,
+    parse_options,
     python_version,
     split_sentences,
 )
@@ -120,11 +121,12 @@ def error_frame(request_id, code: str, message: str) -> dict:
 class Job:
     """One ``speak`` request. `finished` makes late frames from a timed-out job impossible."""
 
-    def __init__(self, request_id, text: str, voice_id: str, speed: float):
+    def __init__(self, request_id, text: str, voice_id: str, speed: float, options: dict | None = None):
         self.request_id = request_id
         self.text = text
         self.voice_id = voice_id
         self.speed = speed
+        self.options = parse_options(options)
         self.cancelled = threading.Event()
         self.lock = threading.Lock()
         self.finished = False
@@ -286,8 +288,16 @@ class Host:
         except (TypeError, ValueError):
             speed = 1.0
 
-        job = Job(request_id, text, voice_id, speed)
-        log(f"speak request_id={request_id} chars={len(text)} voice={voice_id} speed={speed}")
+        # Optional pause/smooth options (TEXT2SPEAK-14); missing/invalid fields
+        # keep the historical defaults. Parsed here so both Job and the log see
+        # the clamped values.
+        options = parse_options(message.get("options"))
+        job = Job(request_id, text, voice_id, speed, options)
+        log(
+            f"speak request_id={request_id} chars={len(text)} voice={voice_id} speed={speed} "
+            f"comma_ms={options['commaPauseMs']} sentence_ms={options['sentencePauseMs']} "
+            f"newline_ms={options['newlinePauseMs']} smooth={int(options['smoothComma'])}"
+        )
 
         with self._cv:
             if self._current is not None:
@@ -364,7 +374,7 @@ class Host:
         self.engine.last_voice = job.voice_id
         started = time.time()
         frames = 0
-        sentences = split_sentences(job.text)
+        sentences = split_sentences(job.text, job.options)
         if not sentences:
             self._finish(job, {"ok": True, "request_id": job.request_id, "done": True})
             return
