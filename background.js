@@ -48,6 +48,7 @@ import {
 } from './lib/native.js';
 import { cleanText } from './lib/clean-text.js';
 import { prepareSpeechText } from './lib/speech-rules.js';
+import { migrateStoredSettings, settingsFromStorage } from './lib/settings.js';
 import {
   WAV_BITS_PER_SAMPLE,
   WAV_CHANNELS,
@@ -122,7 +123,9 @@ const readSettings = async () => {
     chrome.storage.sync.get(DEFAULTS),
     chrome.storage.sync.get(PAUSE_DEFAULTS),
   ]);
-  return { ...base, ...pauses };
+  // Normalise every snapshot through the shared settings contract so legacy/
+  // corrupt stored values can never reach the offscreen engine or host.
+  return settingsFromStorage({ ...base, ...pauses });
 };
 
 const newRequestId = () => globalThis.crypto?.randomUUID?.() || `r${Date.now()}${Math.random()}`;
@@ -1710,7 +1713,12 @@ async function handleNativeMessage(message) {
   }
 }
 
-/** One-shot rewrite of settings left behind by the Piper build. */
+/**
+ * One-shot rewrite of settings left behind by older builds (TEXT2SPEAK-20).
+ * The pure helper in lib/settings.js migrates the Piper-era values, clamps
+ * out-of-range rate/pause values and drops corrupt dictionary entries; legacy
+ * keys stay explicit here so the documented migrations remain auditable.
+ */
 async function migrateSettings() {
   let stored = {};
   try {
@@ -1719,13 +1727,13 @@ async function migrateSettings() {
     return;
   }
 
-  const patch = {};
+  const { patch } = migrateStoredSettings(stored);
   if (stored.engine === 'neural') patch.engine = 'native';
   else if (stored.engine && !ENGINES.includes(stored.engine)) patch.engine = DEFAULTS.engine;
   if (typeof stored.voiceId === 'string' && LEGACY_VOICE_IDS.has(stored.voiceId)) {
     patch.voiceId = DEFAULT_VOICE_ID;
   }
-  if (typeof stored.preload !== 'boolean') patch.preload = DEFAULTS.preload;
+  if ('preload' in stored && typeof stored.preload !== 'boolean') patch.preload = DEFAULTS.preload;
 
   if (Object.keys(patch).length > 0) await chrome.storage.sync.set(patch);
 }

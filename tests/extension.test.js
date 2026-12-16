@@ -545,9 +545,10 @@ test('HTML script tags are local, existing modules (no remote scripts)', () => {
   const scriptRe = /<script\b([^>]*)>/giu;
   const srcRe = /\bsrc\s*=\s*["']([^"']+)["']/iu;
   const htmlFiles = walk(ROOT).filter(isHtml);
-  assert.ok(htmlFiles.length >= 2, 'popup.html and offscreen.html must exist');
+  assert.ok(htmlFiles.length >= 3, 'popup.html, offscreen.html and options.html must exist');
 
   let seen = 0;
+  const pagesWithScripts = [];
   for (const file of htmlFiles) {
     const html = readFileSync(file, 'utf8');
     for (const match of html.matchAll(scriptRe)) {
@@ -555,6 +556,7 @@ test('HTML script tags are local, existing modules (no remote scripts)', () => {
       const src = attrs.match(srcRe)?.[1];
       if (!src) continue; // inline script: none allowed, checked below
       seen += 1;
+      pagesWithScripts.push(rel(file));
       assert.ok(!/^(?:https?:)?\/\//iu.test(src), `${rel(file)}: refuses remote script "${src}"`);
       const target = path.resolve(path.dirname(file), src);
       assert.ok(existsSync(target), `${rel(file)}: script "${src}" does not exist`);
@@ -562,7 +564,12 @@ test('HTML script tags are local, existing modules (no remote scripts)', () => {
     }
     assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>[\s\S]*?[^\s<][\s\S]*?<\/script>/iu, `${rel(file)}: inline scripts are not allowed`);
   }
-  assert.equal(seen, 2, 'exactly popup.html and offscreen.html load one module each');
+  assert.equal(seen, 3, 'exactly popup.html, offscreen.html and options.html load one module each (TEXT2SPEAK-20)');
+  assert.deepEqual(
+    [...pagesWithScripts].sort(),
+    ['offscreen.html', 'options.html', 'popup.html'],
+    'every extension page (popup, offscreen, options) loads exactly one local module script',
+  );
 });
 
 test('every relative import / new URL() resolves to an existing file', () => {

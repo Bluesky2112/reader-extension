@@ -72,6 +72,10 @@ const pageReadHint = $('pageReadHint');
 const cacheSize = $('cacheSize');
 const clearAudioCacheButton = $('clearAudioCache');
 const cacheStatus = $('cacheStatus');
+const quickTestText = $('quickTestText');
+const quickTestButton = $('quickTestButton');
+const quickTestStatus = $('quickTestStatus');
+const openOptionsLink = $('openOptionsLink');
 
 let settings = { ...DEFAULTS };
 let voiceCatalogue = { voices: [], defaultVoice: DEFAULT_VOICE_ID };
@@ -93,6 +97,122 @@ let pageTabUrl = '';
 let positionStore = {};
 
 const send = (payload) => chrome.runtime.sendMessage({ target: TARGET.BACKGROUND, ...payload });
+
+// ---------------------------------------------------------------------------
+// Quick test ("Dán text để nghe thử") - TEXT2SPEAK-20
+// ---------------------------------------------------------------------------
+//
+// The popup speaks pasted text through the normal MSG.SPEAK / MSG.STOP
+// pipeline: background attaches the current settings snapshot and offscreen
+// runs the same clean/dictionary/normalise steps as page reading. No tab or
+// text selection is involved, and nothing here writes settings.
+
+function createQuickTestController({ send, getText, setStatus, setButton, msg = MSG }) {
+  let generation = 0;
+  let active = false;
+
+  function render() {
+    setButton(active ? 'Dừng' : 'Nghe thử', active);
+  }
+
+  function deactivate(message, tone = '') {
+    generation += 1;
+    active = false;
+    render();
+    if (message) setStatus(message, tone);
+  }
+
+  async function speak() {
+    const text = String(getText() ?? '').trim();
+    if (!text) {
+      setStatus('Hãy dán văn bản để nghe thử.', 'error');
+      return { action: 'speak', ok: false, error: 'empty' };
+    }
+
+    const token = ++generation;
+    active = true;
+    render();
+    setStatus('Đang nghe thử…', '');
+    try {
+      const response = await send({ type: msg.SPEAK, text });
+      if (token !== generation) return { action: 'speak', ok: false, stale: true };
+      if (!response || response.ok === false) {
+        const error = response?.error || 'lỗi không rõ';
+        deactivate(`Không nghe thử được: ${error}.`, 'error');
+        return { action: 'speak', ok: false, error };
+      }
+      return { action: 'speak', ok: true };
+    } catch (error) {
+      if (token !== generation) return { action: 'speak', ok: false, stale: true };
+      const errorText = String(error?.message || error);
+      deactivate(`Không kết nối được extension: ${errorText}.`, 'error');
+      return { action: 'speak', ok: false, error: errorText };
+    }
+  }
+
+  async function toggle() {
+    if (!active) return speak();
+
+    deactivate('Đã dừng nghe thử.', '');
+    try {
+      await send({ type: msg.STOP });
+      return { action: 'stop', ok: true };
+    } catch (error) {
+      return { action: 'stop', ok: false, error: String(error?.message || error) };
+    }
+  }
+
+  function handleEvent(message) {
+    if (!message || !active) return false;
+    if (message.type === 'error') {
+      const error = message.message || 'lỗi không rõ';
+      deactivate(`Không nghe thử được: ${error}.`, 'error');
+      return true;
+    }
+    if (message.type === 'stopped' || message.type === 'ended') {
+      deactivate(message.type === 'ended' ? 'Đã nghe xong.' : 'Đã dừng nghe thử.', '');
+      return true;
+    }
+    // A page read (tabId is a number) supersedes the popup quick test.
+    if (message.type === 'playback' && message.tabId != null) {
+      deactivate('Đã dừng nghe thử.', '');
+      return true;
+    }
+    return false;
+  }
+
+  function stop() {
+    if (!active) return false;
+    deactivate('Đã dừng nghe thử.', '');
+    return true;
+  }
+
+  render();
+  return {
+    toggle,
+    handleEvent,
+    stop,
+    snapshot: () => ({ active }),
+  };
+}
+
+function setQuickTestStatus(message, tone = '') {
+  if (!quickTestStatus) return;
+  quickTestStatus.textContent = message;
+  quickTestStatus.className = tone ? `hint ${tone}` : 'hint';
+}
+
+const quickTestController = createQuickTestController({
+  send: (payload) => send(payload),
+  getText: () => (quickTestText ? quickTestText.value : ''),
+  setStatus: setQuickTestStatus,
+  setButton: (label, active) => {
+    if (!quickTestButton) return;
+    quickTestButton.textContent = label;
+    quickTestButton.setAttribute('aria-pressed', active ? 'true' : 'false');
+  },
+  msg: { SPEAK: MSG.SPEAK, STOP: MSG.STOP },
+});
 
 const ENGINE_HINTS = {
   auto: 'VieNeu chạy qua native messaging khi host đã cài; nếu chưa có host, extension đọc ngay bằng giọng hệ điều hành và báo lý do.',
@@ -748,6 +868,19 @@ docsLink.addEventListener('click', (event) => {
   chrome.tabs.create({ url: chrome.runtime.getURL('docs/native-host.md') });
 });
 
+openOptionsLink.addEventListener('click', (event) => {
+  event.preventDefault();
+  if (typeof chrome.runtime.openOptionsPage === 'function') {
+    chrome.runtime.openOptionsPage();
+    return;
+  }
+  chrome.tabs.create({ url: chrome.runtime.getURL('options.html') });
+});
+
+quickTestButton.addEventListener('click', () => {
+  quickTestController.toggle();
+});
+
 try {
   speechSynthesis.addEventListener('voiceschanged', () => {
     populateSystemVoices(systemVoiceSelect.value);
@@ -850,6 +983,7 @@ chrome.runtime.onMessage.addListener((message) => {
   }
 
   if (message.type === 'playback') {
+    quickTestController.handleEvent(message);
     if (message.state === 'playing' || message.state === 'paused') {
       setPlayback(message.state, message.engine);
     } else {
@@ -859,6 +993,7 @@ chrome.runtime.onMessage.addListener((message) => {
   }
 
   if (message.type === 'stopped' || message.type === 'ended' || message.type === 'error') {
+    quickTestController.handleEvent(message);
     setPlayback('idle');
     return;
   }
