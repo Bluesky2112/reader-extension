@@ -1,11 +1,13 @@
 import {
   DEFAULTS,
   DEFAULT_VOICE_ID,
+  EXPECTED_HOST_VERSION,
   MSG,
   PAUSE_DEFAULTS,
   TARGET,
   clampPause,
   clampRate,
+  evaluateHostVersion,
 } from './lib/constants.js';
 import {
   addSpeechRule,
@@ -36,6 +38,9 @@ const rateLabel = $('val');
 const playbackDot = $('playbackDot');
 const playbackStatus = $('playbackStatus');
 const hostInfo = $('hostInfo');
+const hostWarning = $('hostWarning');
+const hostWarningDetail = $('hostWarningDetail');
+const hostStatus = $('hostStatus');
 const docsLink = $('docsLink');
 const normalizeSpeechToggle = $('normalizeSpeechToggle');
 const normalizeSpeechHint = $('normalizeSpeechHint');
@@ -65,7 +70,17 @@ const pageReadHint = $('pageReadHint');
 
 let settings = { ...DEFAULTS };
 let voiceCatalogue = { voices: [], defaultVoice: DEFAULT_VOICE_ID };
-let hostState = { available: true, state: 'connecting', modelLoaded: false, lastError: '' };
+let hostState = {
+  available: true,
+  state: 'connecting',
+  modelLoaded: false,
+  lastError: '',
+  hostVersion: null,
+  hostBuild: null,
+  expectedHostVersion: EXPECTED_HOST_VERSION,
+  hostVersionStatus: 'unknown',
+  hostOutdated: false,
+};
 let playback = { state: 'idle', engine: null };
 let dictionaryDirty = false;
 let pageTab = null;
@@ -211,10 +226,44 @@ function populateSystemVoices(selected) {
   systemVoiceSelect.value = selected || '';
 }
 
+function hostVersionLabel() {
+  if (!hostState.hostVersion) return 'không rõ phiên bản';
+  return `v${hostState.hostVersion}${hostState.hostBuild ? ` (build ${hostState.hostBuild})` : ''}`;
+}
+
+function hostVersionNotice() {
+  const expected = hostState.expectedHostVersion || EXPECTED_HOST_VERSION;
+  const status = hostState.hostVersionStatus;
+  if (status === 'missing') {
+    return `Host cũ — cần cập nhật: host không báo phiên bản, cần ≥ ${expected}. Chạy scripts\\update-host.ps1 rồi Reload extension.`;
+  }
+  if (status === 'invalid') {
+    return `Host cũ — cần cập nhật: phiên bản host "${hostState.hostVersion}" không hợp lệ, cần ≥ ${expected}. Chạy scripts\\update-host.ps1.`;
+  }
+  return `Host cũ — cần cập nhật: host ${hostVersionLabel()}, cần ≥ ${expected}. Chạy scripts\\update-host.ps1 rồi Reload extension.`;
+}
+
+function renderHostVersion() {
+  const outdated = hostState.hostOutdated === true;
+  if (hostWarning) {
+    hostWarning.hidden = !outdated;
+    if (outdated && hostWarningDetail) hostWarningDetail.textContent = hostVersionNotice();
+  }
+  if (hostStatus) {
+    const model = hostState.modelLoaded
+      ? 'model đã nạp'
+      : hostState.state === 'warming'
+        ? 'model đang nạp'
+        : 'model chưa nạp';
+    hostStatus.textContent = `Host ${hostVersionLabel()} • ${model}`;
+  }
+}
+
 function renderEngine() {
   const mode = engineSelect.value;
   const state = hostState.state || 'connecting';
   engineDot.className = 'dot';
+  renderHostVersion();
 
   if (mode === 'system') {
     engineDot.classList.add('ready');
@@ -246,7 +295,7 @@ function renderEngine() {
     engineStatus.textContent = 'VieNeu (native)';
     engineDetail.textContent = 'Đang kết nối native host…';
   }
-  hostInfo.textContent = `Host VieNeu • ${voiceCatalogue.voices.length || 0} giọng`;
+  hostInfo.textContent = `Host VieNeu • ${hostVersionLabel()} • ${voiceCatalogue.voices.length || 0} giọng`;
 }
 
 async function refreshVoices() {
@@ -294,11 +343,25 @@ async function refreshStatus() {
   try {
     const response = await send({ type: MSG.STATUS });
     if (response && response.ok !== false) {
+      const responseHost = response.host || {};
+      const responseNative = response.native || {};
+      const rawVersion =
+        responseHost.hostVersion ?? responseNative.hostVersion ?? hostState.hostVersion ?? null;
+      const version = evaluateHostVersion(
+        rawVersion,
+        responseHost.expectedHostVersion || responseNative.expectedHostVersion || EXPECTED_HOST_VERSION,
+      );
+      const reportedKnown = Boolean(version.hostVersion) || Boolean(responseHost.protocol);
       hostState = {
         available: response.native ? response.native.available !== false : response.hostState !== 'unavailable',
         state: response.native?.state || response.hostState || 'connecting',
         modelLoaded: Boolean(response.native?.modelLoaded),
         lastError: response.host?.lastError || '',
+        hostVersion: version.hostVersion || null,
+        hostBuild: responseHost.hostBuild || responseNative.hostBuild || hostState.hostBuild || null,
+        expectedHostVersion: version.expectedVersion,
+        hostVersionStatus: reportedKnown ? version.status : 'unknown',
+        hostOutdated: reportedKnown ? version.outdated : false,
       };
       if (response.active) {
         setPlayback(response.active.state || 'playing', response.active.engine || response.engine);
@@ -686,12 +749,27 @@ chrome.runtime.onMessage.addListener((message) => {
   }
 
   if (message.type === 'host') {
+    const nextVersion = typeof message.hostVersion === 'string' ? message.hostVersion : hostState.hostVersion;
+    const version = evaluateHostVersion(
+      nextVersion,
+      message.expectedHostVersion || hostState.expectedHostVersion || EXPECTED_HOST_VERSION,
+    );
+    const reported = typeof message.hostVersionStatus === 'string' || 'hostVersion' in message;
     hostState = {
       ...hostState,
       available: message.state !== 'unavailable',
       state: message.state || hostState.state,
       modelLoaded: Boolean(message.modelLoaded ?? hostState.modelLoaded),
       lastError: message.message || hostState.lastError,
+      ...(reported
+        ? {
+            hostVersion: version.hostVersion || null,
+            hostBuild: typeof message.hostBuild === 'string' ? message.hostBuild : hostState.hostBuild,
+            expectedHostVersion: version.expectedVersion,
+            hostVersionStatus: version.status,
+            hostOutdated: version.outdated,
+          }
+        : {}),
     };
     renderEngine();
     return;

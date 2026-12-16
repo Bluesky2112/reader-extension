@@ -23,12 +23,14 @@ import {
   DEFAULTS,
   DEFAULT_VOICE_ID,
   ENGINES,
+  EXPECTED_HOST_VERSION,
   MENU_IDS,
   MSG,
   PAUSE_DEFAULTS,
   PLAYBACK_MSG,
   TARGET,
   engineOrDefault,
+  evaluateHostVersion,
   speechOptionsFrom,
 } from './lib/constants.js';
 import {
@@ -125,6 +127,11 @@ const native = {
   state: 'idle', // idle | connecting | warming | ready | unavailable
   protocol: null,
   modelLoaded: false,
+  // Version handshake (TEXT2SPEAK-17): reported in `pong` / `status` frames.
+  hostVersion: null,
+  hostBuild: null,
+  // The "Host cũ" read-time toast is shown once per version, never per sentence.
+  hostVersionNotified: false,
   voiceCache: null, // {voices, defaultVoice}
   lastError: null,
   // Deliberately survives a (re)connect: resetting it inside ensurePort() made
@@ -203,6 +210,9 @@ function ensurePort() {
   native.lastError = null;
   native.modelLoaded = false;
   native.intentionalShutdown = false;
+  native.hostVersion = null;
+  native.hostBuild = null;
+  native.hostVersionNotified = false;
 
   port.onMessage.addListener(onHostFrame);
   port.onDisconnect.addListener(onHostDisconnect);
@@ -225,6 +235,68 @@ function postHost(payload) {
     console.warn('[tts] host post failed', payload?.type, native.lastError);
     return false;
   }
+}
+
+/**
+ * Evaluate the reported host version against MIN_HOST_VERSION. `unknown`
+ * before the host has answered anything (so a not-yet-connected port does not
+ * raise a false "host cũ" banner).
+ */
+function hostVersionFields() {
+  const version = hostVersionState();
+  const known = Boolean(native.hostVersion) || native.protocol !== null;
+  if (!known) {
+    return {
+      hostVersion: null,
+      hostBuild: native.hostBuild || null,
+      expectedHostVersion: version.expectedVersion,
+      hostVersionStatus: 'unknown',
+      hostOutdated: false,
+    };
+  }
+  return {
+    hostVersion: version.hostVersion || null,
+    hostBuild: native.hostBuild || null,
+    expectedHostVersion: version.expectedVersion,
+    hostVersionStatus: version.status,
+    hostOutdated: version.outdated,
+  };
+}
+
+function hostVersionState() {
+  return evaluateHostVersion(native.hostVersion, EXPECTED_HOST_VERSION);
+}
+
+/** Remember `host_version` / `host_build` from a host frame (missing fields = old host). */
+function rememberHostVersion(message) {
+  let changed = false;
+  if (message && typeof message.host_version === 'string' && message.host_version.trim()) {
+    const next = message.host_version.trim();
+    if (next !== native.hostVersion) {
+      native.hostVersion = next;
+      changed = true;
+    }
+  }
+  if (message && typeof message.host_build === 'string' && message.host_build.trim()) {
+    const next = message.host_build.trim();
+    if (next !== native.hostBuild) {
+      native.hostBuild = next;
+      changed = true;
+    }
+  }
+  if (changed) native.hostVersionNotified = false;
+  return changed;
+}
+
+function hostVersionNotice(version) {
+  const expected = `≥ ${version.expectedVersion}`;
+  if (version.status === 'missing') {
+    return `Host cũ — cần cập nhật (host không báo phiên bản, cần ${expected}). Chạy scripts\\update-host.ps1 rồi Reload extension.`;
+  }
+  if (version.status === 'invalid') {
+    return `Host cũ — cần cập nhật (phiên bản host "${version.hostVersion}" không hợp lệ, cần ${expected}). Chạy scripts\\update-host.ps1.`;
+  }
+  return `Host cũ — cần cập nhật (host ${version.hostVersion}, cần ${expected}). Chạy scripts\\update-host.ps1.`;
 }
 
 /** The browser has no usable host: give up for this session (no retries). */
@@ -266,6 +338,9 @@ function onHostDisconnect() {
   native.port = null;
   native.modelLoaded = false;
   native.protocol = null;
+  native.hostVersion = null;
+  native.hostBuild = null;
+  native.hostVersionNotified = false;
 
   // Consume the flag first. A disconnect we asked for is not a crash: no
   // `host disconnected` relay, no HOST_CRASHED frame, no backoff. A "not
@@ -339,6 +414,7 @@ function onHostFrame(message) {
   clearPingWatchdog();
 
   if (message.type === 'pong') {
+    rememberHostVersion(message);
     if (message.protocol !== PROTOCOL) {
       native.lastError = `Host giao thức ${message.protocol}, extension cần ${PROTOCOL}`;
       relayEvent({
@@ -352,7 +428,13 @@ function onHostFrame(message) {
     }
     native.protocol = message.protocol;
     if (native.state === 'connecting') native.state = native.modelLoaded ? 'ready' : 'warming';
-    relayEvent({ type: 'host', state: native.state, protocol: native.protocol });
+    relayEvent({
+      type: 'host',
+      state: native.state,
+      protocol: native.protocol,
+      modelLoaded: native.modelLoaded,
+      ...hostVersionFields(),
+    });
     return;
   }
 
@@ -376,10 +458,16 @@ function onHostFrame(message) {
   }
 
   if (typeof message.model_loaded === 'boolean') {
+    rememberHostVersion(message);
     native.modelLoaded = message.model_loaded;
     if (native.modelLoaded) native.state = 'ready';
     else if (message.model_loading) native.state = 'warming';
-    relayEvent({ type: 'host', state: native.state, modelLoaded: native.modelLoaded });
+    relayEvent({
+      type: 'host',
+      state: native.state,
+      modelLoaded: native.modelLoaded,
+      ...hostVersionFields(),
+    });
   }
 
   // Audio/done frames belong to the offscreen document: it owns the player, the
@@ -453,6 +541,7 @@ function nativeStatusPayload() {
     voices: native.voiceCache?.voices.length || 0,
     defaultVoice: native.voiceCache?.defaultVoice || null,
     lastError: native.lastError,
+    ...hostVersionFields(),
   };
 }
 
@@ -562,6 +651,9 @@ function disconnectHost() {
   native.port = null;
   native.modelLoaded = false;
   native.protocol = null;
+  native.hostVersion = null;
+  native.hostBuild = null;
+  native.hostVersionNotified = false;
   native.voiceCache = null;
   native.state = 'idle';
   native.lastError = null;
@@ -686,6 +778,7 @@ async function handleStatus() {
           modelLoaded: native.modelLoaded,
           voices: native.voiceCache?.voices.length ?? 0,
           lastError: native.lastError,
+          ...hostVersionFields(),
         }
       : null,
     native: {
@@ -695,6 +788,11 @@ async function handleStatus() {
       defaultVoice: payload.defaultVoice,
       voices: payload.voices,
       lastError: payload.lastError,
+      hostVersion: payload.hostVersion,
+      hostBuild: payload.hostBuild,
+      expectedHostVersion: payload.expectedHostVersion,
+      hostVersionStatus: payload.hostVersionStatus,
+      hostOutdated: payload.hostOutdated,
     },
     active,
   };
@@ -1027,6 +1125,7 @@ async function handleNativeMessage(message) {
         protocol: native.protocol,
         modelLoaded: native.modelLoaded,
         error: port ? undefined : native.lastError || 'native-unavailable',
+        ...hostVersionFields(),
       };
     }
     case MSG.NATIVE_SPEAK: {
@@ -1051,6 +1150,16 @@ async function handleNativeMessage(message) {
         return { ok: false, error: native.lastError || 'Không gửi được yêu cầu tới bộ đọc VieNeu.' };
       }
       native.activeRequest = requestId;
+      // An outdated (or version-less) host still reads normally: show the
+      // "Host cũ — cần cập nhật" toast once per version on the first read, never
+      // for every sentence.
+      const version = hostVersionState();
+      if (version.outdated && native.protocol !== null && !native.hostVersionNotified) {
+        native.hostVersionNotified = true;
+        if (typeof message.tabId === 'number') {
+          showTabToast(message.tabId, hostVersionNotice(version), 6000).catch(() => {});
+        }
+      }
       return { ok: true };
     }
     case MSG.NATIVE_STOP: {

@@ -111,11 +111,11 @@ Kỳ vọng `%TEMP%\t2s_smoke.wav` nghe được ở `48000 Hz` (PCM 16-bit mono
 ```
 
 ```json
-{ "ok": true, "request_id": "b1", "type": "pong", "protocol": 1, "host_version": "1.0.0", "python": "3.11.18" }
+{ "ok": true, "request_id": "b1", "type": "pong", "protocol": 1, "host_version": "1.1.0", "host_build": "2026-12-16", "python": "3.11.18" }
 { "ok": true, "request_id": "b2", "model": "vieneu-v3-turbo", "sample_rate": 48000, "speed": 1.0,
   "voices": [ { "id": "Adam bựa", "label": "Adam bựa", "default": true }, { "id": "Hải Đăng", "label": "Hải Đăng" } ] }
 { "ok": true, "request_id": "b3", "model_loaded": true, "model_loading": false, "voice_id": "Adam bựa",
-  "queue_depth": 0, "sample_rate": 48000, "in_flight": "b4" }
+  "queue_depth": 0, "sample_rate": 48000, "in_flight": "b4", "host_version": "1.1.0", "host_build": "2026-12-16", "model": "vieneu-v3-turbo" }
 { "ok": true, "request_id": "b4", "seq": 0, "final": false, "sample_rate": 48000, "duration_ms": 1840, "audio_b64": "UklGR..." }
 { "ok": true, "request_id": "b4", "seq": 1, "final": true,  "sample_rate": 48000, "duration_ms": 2210, "audio_b64": "UklGR..." }
 { "ok": true, "request_id": "b4", "done": true }
@@ -307,7 +307,7 @@ reader-extension/                  # thư mục gốc repo: extension (load unpa
   host/manifest.template.json        # mẫu manifest native (install.ps1 ghi manifest trực tiếp)
 ```
 
-Zip phát hành `readaloud-lite-<version>.zip` chứa nguyên cây trên. **Không** đóng gói model, `voices.json`, venv, `tests/`, `.scratch/`, và **không** đóng gói `host/launcher.cmd` (file đó sinh ra lúc cài, đã `gitignore`). **Cập nhật code `host/` (merge/pull repo KHÔNG tự cập nhật host đã cài):** native manifest trỏ `%LOCALAPPDATA%\ReadAloudLite\host\launcher.cmd` nên phải làm đủ 4 bước: (1) chạy lại `powershell -ExecutionPolicy Bypass -File .\host\install.ps1` (copy đè host + sinh lại launcher); (2) kill tiến trình host python cũ đang giữ module `tts_engine.py` trong RAM (`Get-Process python -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*\Scripts\python.exe' } | Stop-Process`) **hoặc** Reload extension; (3) **Reload** card extension trong `edge://extensions`/`chrome://extensions`; (4) **Reload tab** đang đọc rồi bôi đen đọc lại. Kiểm tra khớp: `(Get-FileHash "$env:LOCALAPPDATA\ReadAloudLite\host\tts_engine.py").Hash` so với `host\tts_engine.py` trong repo. **Đường dẫn registry không đổi** giữa các bản nên không cần gỡ trước. Host trả `protocol: 1`; extension từ chối `protocol` khác ⇒ "cài lại host".
+Zip phát hành `readaloud-lite-<version>.zip` chứa nguyên cây trên. **Không** đóng gói model, `voices.json`, venv, `tests/`, `.scratch/`, và **không** đóng gói `host/launcher.cmd` (file đó sinh ra lúc cài, đã `gitignore`). **Cập nhật code `host/` (merge/pull repo KHÔNG tự cập nhật host đã cài):** native manifest trỏ `%LOCALAPPDATA%\ReadAloudLite\host\launcher.cmd`, nên sau khi code `host/` đổi chạy **một lệnh** (idempotent, không admin): `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-host.ps1`. Script đọc `PythonPath`/`ModelDir`/`VoicesFile` từ `launcher.cmd` hiện có (hoặc tham số `-PythonPath`/`-ModelDir`/`-VoicesFile` / env `READALOUD_*`), chạy `host\install.ps1` (copy host + sinh lại launcher), dừng **đúng** tiến trình python host có command line `ReadAloudLite\host\host.py` (không kill python lạ), rồi chạy `host\_smoke.py` bản đã cài; hỗ trợ `-WhatIf` (xem trước) và `-NoKill` (không dừng host cũ). Sau đó **Reload** extension trong `edge://extensions`/`chrome://extensions` và **Reload tab** đang đọc. Khởi động lại trình duyệt/reboot **không** cần chạy script (trình duyệt tự spawn `launcher.cmd` đã cài; host thoát theo EOF); chỉ chạy `update-host.ps1` khi code `host/` đổi hoặc popup cảnh báo **Host cũ — cần cập nhật**. Kiểm tra khớp: popup hiển thị `host_version`/`host_build` + trạng thái model, hoặc `(Get-FileHash "$env:LOCALAPPDATA\ReadAloudLite\host\tts_engine.py").Hash` so với `host\tts_engine.py` trong repo. **Đường dẫn registry không đổi** giữa các bản nên không cần gỡ trước. Host trả `protocol: 1` kèm `host_version`/`host_build` (additive) trong `pong` và `status`; extension từ chối `protocol` khác ⇒ "cài lại host", còn host thiếu version hoặc cũ hơn `MIN_HOST_VERSION` trong `lib/constants.js` chỉ bị cảnh báo (popup + toast một lần khi đọc, không chặn đọc).
 
 **Giới hạn normalize của VieNeu:** `10/2025` được sea-g2p/VieNeu đọc thành "mười năm hai nghìn không trăm hai mươi lăm" (và thời lượng vẫn sạch nhờ `infer_max_chars`), nên nghe sai ngày tháng dù không còn ngắt quãng phi logic. Muốn đọc đúng, viết "tháng 10 năm 2025" trong văn bản trước khi gửi host; host **không** tự sửa text.
 
@@ -334,7 +334,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\host\install.ps1 -WhatIf  
 - Đích cài mặc định `%LOCALAPPDATA%\ReadAloudLite`; `-InstallDir` cho phép cài song song/portable (truyền cùng `-InstallDir` cho `uninstall.ps1`). `uninstall.ps1` chỉ xoá `-InstallDir` khi leaf là `ReadAloudLite` **và** nằm dưới `%LOCALAPPDATA%`; ngoài ra (bản portable ổ khác) phải thêm `-Force`.
 - Repo **không** chứa `launcher.cmd` (`host/launcher.cmd` đã `gitignore`); installer là nguồn duy nhất sinh ra nó.
 
-install.ps1 làm: dò 3 đường dẫn → copy `host.py`/`tts_engine.py`/`requirements.txt`/`_smoke.py`/`README.md` → **sinh `launcher.cmd`** → ghi `native\com.readaloudlite.host.json` (không BOM) → set 4 khoá `HKCU` (§5) → `Unblock-File`. Idempotent: chạy lại để nâng cấp.
+install.ps1 làm: dò 3 đường dẫn → copy `host.py`/`tts_engine.py`/`requirements.txt`/`_smoke.py`/`README.md` → **sinh `launcher.cmd`** → ghi `native\com.readaloudlite.host.json` (không BOM) → set 4 khoá `HKCU` (§5) → `Unblock-File`. Idempotent: chạy lại để nâng cấp. Khi nâng cấp code `host/` đã cài, cách một lệnh là `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-host.ps1` (§7): nó đọc lại cấu hình từ `launcher.cmd`, chạy `install.ps1`, dừng đúng host python cũ và chạy `_smoke.py`.
 
 1. Kiểm tra phụ thuộc (§2) → phải ra `vieneu 3.8.5` và `voices: 25`. Nếu sai: chạy lại `install.ps1 -PythonPath ... -ModelDir ... -VoicesFile ...`; **đừng** sửa tay `launcher.cmd` (lần cài sau sẽ ghi đè).
 2. Chạy tay host một lần (bắt lỗi sớm, không qua Chrome) — lấy python từ launcher vừa sinh:

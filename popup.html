@@ -61,11 +61,26 @@
     .button-row button:hover { background: #f1f3f4; }
     .hint.error { color: #d93025; }
     .hint.ok { color: #1e8e3e; }
+    .banner {
+      margin: 0 0 10px; padding: 8px 10px; border: 1px solid #f9ab00;
+      border-radius: 8px; background: #fef7e0; color: #7a4d00; font-size: 12px;
+    }
+    .banner strong { display: block; margin-bottom: 2px; }
+    .badge {
+      display: inline-block; padding: 1px 6px; border-radius: 999px;
+      font-size: 10.5px; font-weight: 600; background: #f1f3f4; color: #5f6368;
+    }
+    .badge.warn { background: #fce8e6; color: #a50e0e; }
     footer { margin-top: 12px; padding-top: 9px; border-top: 1px solid #eee; color: #5f6368; font-size: 11px; }
   </style>
 </head>
 <body>
   <h1>Read Aloud Lite</h1>
+
+  <div class="banner" id="hostWarning" role="alert" hidden>
+    <strong><span class="badge warn">Host cũ — cần cập nhật</span></strong>
+    <div id="hostWarningDetail"></div>
+  </div>
 
   <div class="switch-container">
     <span style="font-weight: 600">Bật extension</span>
@@ -96,6 +111,7 @@
       <span id="playbackStatus">Chưa đọc</span>
     </div>
     <div class="hint" id="engineDetail"></div>
+    <div class="hint" id="hostStatus"></div>
   </div>
 
   <div class="card" id="pageReadCard">

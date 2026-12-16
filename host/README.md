@@ -110,24 +110,28 @@ every rejected candidate path and why; `-WhatIf` previews without changing anyth
 Merge/pull code trong repo **không** tự cập nhật bản host đang cài trong
 `%LOCALAPPDATA%\ReadAloudLite\host` — native manifest trỏ vào bản đã copy ở đó,
 và tiến trình python đang chạy còn giữ module `tts_engine.py` cũ trong RAM. Sau
-khi cập nhật code `host/`, làm đủ 4 bước:
+khi cập nhật code `host/`, chạy **một lệnh** từ thư mục gốc repo (idempotent,
+không cần admin, không in secrets):
 
-1. Chạy lại installer từ thư mục gốc repo (copy đè host + sinh lại `launcher.cmd`):
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\host\install.ps1
-   ```
-2. Tắt tiến trình host python cũ đang giữ module trong RAM (hoặc bấm **Reload**
-   extension trong `edge://extensions`/`chrome://extensions`):
-   ```powershell
-   Get-Process python -ErrorAction SilentlyContinue |
-     Where-Object { $_.Path -like '*\Scripts\python.exe' } | Stop-Process
-   ```
-3. Reload extension (nếu chưa làm ở bước 2).
-4. **Reload tab** đang đọc (content script được inject lại) rồi bôi đen đọc lại.
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-host.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-host.ps1 -WhatIf   # xem trước
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-host.ps1 -NoKill   # không dừng host cũ
+```
 
-Thiếu bước 1 thì máy vẫn chạy `tts_engine.py` bản cũ; thiếu bước 2 thì host cũ
-vẫn phục vụ tới khi port đóng. Kiểm tra phiên bản đang cài:
-`(Get-FileHash "$env:LOCALAPPDATA\ReadAloudLite\host\tts_engine.py").Hash` so với
+Script đọc `PythonPath`/`ModelDir`/`VoicesFile` từ `host\launcher.cmd` hiện có (tham số
+`-PythonPath`/`-ModelDir`/`-VoicesFile` hoặc biến môi trường `READALOUD_*` khi chưa có
+launcher), chạy `host\install.ps1` (copy host + sinh lại `launcher.cmd`), dừng **đúng**
+tiến trình python host của ReadAloudLite (lọc command line chứa
+`ReadAloudLite\host\host.py`, không đụng python lạ), rồi chạy `host\_smoke.py` bản đã cài
+bằng đúng interpreter/env của launcher. Sau đó **Reload** extension và **Reload tab** đang
+đọc rồi bôi đen đọc lại.
+
+Khởi động lại trình duyệt/reboot **không** cần chạy script: trình duyệt tự spawn
+`launcher.cmd` đã cài (host tự thoát khi port đóng/EOF). Chỉ chạy `update-host.ps1` khi
+code `host/` trong repo thay đổi (hoặc popup báo **Host cũ — cần cập nhật**). Kiểm tra
+phiên bản: popup hiển thị `host_version`/`host_build` + trạng thái model, hoặc so
+`(Get-FileHash "$env:LOCALAPPDATA\ReadAloudLite\host\tts_engine.py").Hash` với
 `host\tts_engine.py` trong repo.
 
 ## Protocol
@@ -152,15 +156,16 @@ Requests:
 Responses:
 
 ```json
-{ "ok": true, "request_id": "a1", "type": "pong", "protocol": 1, "host_version": "1.0.0",
-  "python": "3.11.18", "model": "vieneu-v3-turbo" }
+{ "ok": true, "request_id": "a1", "type": "pong", "protocol": 1, "host_version": "1.1.0",
+  "host_build": "2026-12-16", "python": "3.11.18", "model": "vieneu-v3-turbo" }
 
 { "ok": true, "request_id": "a2", "model": "vieneu-v3-turbo", "sample_rate": 48000,
   "default_voice": "Adam bựa",
   "voices": [ { "id": "Adam bựa", "label": "Adam bựa", "default": true, "offline": true }, … ] }
 
 { "ok": true, "request_id": "a3", "model_loaded": true, "model_loading": false,
-  "voice_id": "Adam bựa", "queue_depth": 0, "in_flight": "a5", "sample_rate": 48000 }
+  "voice_id": "Adam bựa", "queue_depth": 0, "in_flight": "a5", "sample_rate": 48000,
+  "host_version": "1.1.0", "host_build": "2026-12-16", "model": "vieneu-v3-turbo" }
 
 { "ok": true, "request_id": "a4", "model_loading": true }        // or model_loaded: true
 { "ok": true, "request_id": "a6", "stopped": true }

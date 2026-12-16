@@ -33,7 +33,6 @@ import time
 import traceback
 
 PROTOCOL = 1
-HOST_VERSION = "1.0.0"
 
 MAX_INBOUND = 256 * 1024  # soft cap for browser -> host frames
 MAX_OUTBOUND = 900_000  # hard cap for host -> browser frames (Chrome allows 1 MB)
@@ -50,6 +49,8 @@ SUPPORTED_TYPES = ("ping", "list_voices", "status", "warm", "speak", "stop")
 from tts_engine import (  # noqa: E402
     DEFAULT_MODEL,
     DEFAULT_VOICE,
+    HOST_BUILD,
+    HOST_VERSION,
     MAX_TEXT,
     EngineError,
     SAMPLE_RATE,
@@ -184,6 +185,7 @@ class Host:
                     "type": "pong",
                     "protocol": PROTOCOL,
                     "host_version": HOST_VERSION,
+                    "host_build": HOST_BUILD,
                     "python": python_version(),
                     "model": DEFAULT_MODEL,
                 }
@@ -223,6 +225,9 @@ class Host:
                     "queue_depth": queue_depth,
                     "in_flight": in_flight,
                     "sample_rate": state["sample_rate"],
+                    "host_version": state.get("host_version", HOST_VERSION),
+                    "host_build": state.get("host_build", HOST_BUILD),
+                    "model": state.get("model", DEFAULT_MODEL),
                 }
             )
             return
