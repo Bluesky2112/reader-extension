@@ -208,6 +208,19 @@
     <div class="hint" id="dictionaryStatus" role="status"></div>
   </div>
 
+  <div class="card" id="audioCacheCard">
+    <div class="shortcut-title">Cache audio (VieNeu)</div>
+    <div class="hint" id="cacheSize" role="status">Đang kiểm tra cache…</div>
+    <div class="button-row">
+      <button type="button" id="clearAudioCache">Xóa cache audio</button>
+    </div>
+    <div class="hint" id="cacheStatus" role="status"></div>
+    <div class="hint">
+      PCM đã tổng hợp được lưu theo hash trong %LOCALAPPDATA%\ReadAloudLite\cache để đọc lại nhanh hơn;
+      tên tệp là hash, không chứa văn bản. Xóa cache chỉ xóa tệp cache của host, không đụng model/giọng/cài đặt.
+    </div>
+  </div>
+
   <div class="card" id="shortcutsCard">
     <div class="shortcut-title">Phím tắt &amp; menu chuột phải</div>
     <ul class="shortcut-list">

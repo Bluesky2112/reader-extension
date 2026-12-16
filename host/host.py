@@ -18,6 +18,13 @@ Threading model (this is what makes "bấm là đọc" work):
 Only the worker touches the model. A new ``speak`` cancels the previous one;
 nothing is queued (there is no backlog to grow stale).
 
+Additive cache protocol (TEXT2SPEAK-18): ``cache_stats`` and ``clear_cache``
+are answered on the reader thread from the engine's disk PCM cache and never
+touch the model or the current read. Within one multi-sentence ``speak`` job a
+daemon producer thread (:class:`SentencePrefetcher`) synthesises sentence k+1
+while the frames of sentence k are still being sent/played; the worker thread
+still emits every frame in order and only for the active, non-cancelled job.
+
 stdout is the protocol: nothing else may ever write to it.
 """
 
@@ -26,6 +33,7 @@ from __future__ import annotations
 import json
 import msvcrt
 import os
+import queue
 import struct
 import sys
 import threading
@@ -42,7 +50,9 @@ SENTENCE_TIMEOUT_S = 120.0
 LOAD_GUARD_S = 120.0
 ORPHAN_CHECK_S = 2.0
 
-SUPPORTED_TYPES = ("ping", "list_voices", "status", "warm", "speak", "stop")
+SUPPORTED_TYPES = ("ping", "list_voices", "status", "warm", "speak", "stop", "cache_stats", "clear_cache")
+
+PREFETCH_MAX_FRAMES = 4
 
 
 # Import after the sys.path is known: the launcher runs this file directly.
@@ -140,6 +150,100 @@ class Job:
         if self.cancel_reason is None:
             self.cancel_reason = reason
         self.cancelled.set()
+
+
+class SentencePrefetcher:
+    """Producer/consumer lookahead for one multi-sentence speak job.
+
+    A daemon producer thread synthesizes sentences in order and enqueues frames
+    into a bounded queue, so synthesis of sentence k+1 begins as soon as the last
+    frame of sentence k has been queued - before the consumer has finished
+    sending it and before the browser has finished playing sentence k. Sentence
+    0 is produced immediately with no pre-work so first-frame latency is
+    unchanged. All frames are still emitted only for the active non-cancelled
+    job.
+    """
+
+    def __init__(self, sentences, frames_for, should_stop, max_frames=PREFETCH_MAX_FRAMES):
+        self._sentences = list(sentences)
+        self._frames_for = frames_for
+        self._should_stop = should_stop
+        self._queue = queue.Queue(maxsize=max(1, int(max_frames)))
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._produce, name="tts-prefetch", daemon=True)
+        self._thread.start()
+
+    def _put(self, item) -> bool:
+        while not self._stop.is_set() and not self._should_stop():
+            try:
+                self._queue.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _produce(self) -> None:
+        try:
+            last_index = len(self._sentences) - 1
+            for index, (sentence, pause) in enumerate(self._sentences):
+                if self._stop.is_set() or self._should_stop():
+                    return
+                frames = self._frames_for(index, sentence, pause)
+                previous = None
+                try:
+                    for wav in frames:
+                        if self._stop.is_set() or self._should_stop():
+                            return
+                        # Hold one frame back so the last frame of a sentence is
+                        # marked final only on the very last sentence.
+                        if previous is not None:
+                            if not self._put(("frame", previous, False)):
+                                return
+                        previous = wav
+                    if previous is not None:
+                        if not self._put(("frame", previous, index == last_index)):
+                            return
+                finally:
+                    close = getattr(frames, "close", None)
+                    if callable(close):
+                        close()
+            self._put(("done", None, False))
+        except BaseException as error:  # noqa: BLE001 - forwarded to the consumer
+            if not (self._stop.is_set() or self._should_stop()):
+                self._put(("error", error, False))
+
+    def items(self):
+        """Yield ``(wav, final)`` in order; raises a producer error as-is."""
+        while True:
+            if self._stop.is_set() or self._should_stop():
+                return
+            try:
+                item = self._queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            kind = item[0]
+            if kind == "done":
+                return
+            if kind == "error":
+                raise item[1]
+            yield item[1], item[2]
+
+    def stop(self) -> None:
+        """Stop the producer, drain queued frames and join the producer once."""
+        self._stop.set()
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+            if self._thread is thread:
+                self._thread = None
 
 
 class Host:
@@ -253,6 +357,52 @@ class Host:
         if kind == "stop":
             self._cancel_current()
             self.writer.send({"ok": True, "request_id": request_id, "stopped": True})
+            return
+
+        if kind == "cache_stats":
+            # Cache problems are non-fatal and never invent a new protocol error
+            # code: an unexpected failure replies ok:true with zeroed values.
+            try:
+                stats = self.engine.cache_stats()
+                payload = {
+                    "ok": True,
+                    "request_id": request_id,
+                    "cache_bytes": stats["bytes"],
+                    "cache_files": stats["files"],
+                    "cache_max_bytes": stats["max_bytes"],
+                    "cache_enabled": stats["enabled"],
+                }
+            except Exception as error:  # noqa: BLE001 - cache never breaks the host
+                log(f"cache stats failed: {type(error).__name__}")
+                payload = {
+                    "ok": True,
+                    "request_id": request_id,
+                    "cache_bytes": 0,
+                    "cache_files": 0,
+                    "cache_max_bytes": 0,
+                    "cache_enabled": False,
+                }
+            self.writer.send(payload)
+            return
+
+        if kind == "clear_cache":
+            try:
+                cleared = self.engine.clear_cache()
+                payload = {
+                    "ok": True,
+                    "request_id": request_id,
+                    "cleared_bytes": cleared["bytes"],
+                    "cleared_files": cleared["files"],
+                }
+            except Exception as error:  # noqa: BLE001 - cache never breaks the host
+                log(f"cache clear failed: {type(error).__name__}")
+                payload = {
+                    "ok": True,
+                    "request_id": request_id,
+                    "cleared_bytes": 0,
+                    "cleared_files": 0,
+                }
+            self.writer.send(payload)
             return
 
         self.writer.send(
@@ -384,31 +534,23 @@ class Host:
             self._finish(job, {"ok": True, "request_id": job.request_id, "done": True})
             return
 
-        last_wav = None
+        # Lookahead: the producer synthesises sentence k+1 while this thread is
+        # still sending the frames of sentence k. Every frame is still emitted
+        # in order and only for this active, non-cancelled job.
+        prefetcher = SentencePrefetcher(
+            sentences,
+            lambda index, sentence, pause: self._guarded_frames(job, sentence, pause),
+            lambda: job.cancelled.is_set() or job.finished,
+        )
+        prefetcher.start()
         try:
-            for index, (sentence, pause) in enumerate(sentences):
+            for wav, final in prefetcher.items():
                 if job.cancelled.is_set() or job.finished:
-                    break
-                is_last_sentence = index == len(sentences) - 1
-
-                if is_last_sentence:
-                    # The last sentence is materialised so its final WAV can be
-                    # flagged `final:true` without delaying any earlier frame.
-                    wavs = list(self._guarded_frames(job, sentence, pause))
-                    for wav in wavs[:-1]:
-                        if job.cancelled.is_set() or job.finished:
-                            return self._after_cancel(job)
-                        if not self._send_audio(job, wav, final=False):
-                            return
-                        frames += 1
-                    last_wav = wavs[-1] if wavs else None
-                else:
-                    for wav in self._guarded_frames(job, sentence, pause):
-                        if job.cancelled.is_set() or job.finished:
-                            return self._after_cancel(job)
-                        if not self._send_audio(job, wav, final=False):
-                            return
-                        frames += 1
+                    self._after_cancel(job)
+                    return
+                if not self._send_audio(job, wav, final=final):
+                    return
+                frames += 1
         except EngineError as error:
             self._disarm_timeout()
             log(f"job error request_id={job.request_id} code={error.code}")
@@ -422,15 +564,14 @@ class Host:
                 error_frame(job.request_id, "SYNTH_FAILED", f"Không tổng hợp được câu: {error}"),
             )
             return
+        finally:
+            # Join the producer before leaving the job: no lingering producer may
+            # touch the shared watchdog or the engine for a later job.
+            prefetcher.stop()
 
         if job.cancelled.is_set() or job.finished:
             self._after_cancel(job)
             return
-
-        if last_wav is not None:
-            if not self._send_audio(job, last_wav, final=True):
-                return
-            frames += 1
 
         log(
             "speak done request_id=%s frames=%d took=%.2fs first_frame=%.2fs"

@@ -18,6 +18,7 @@
 // lifetime; it is not a lease on the worker and must not own the host.
 
 import {
+  CACHE_MSG,
   COMMANDS,
   CONTEXT_MSG,
   DEFAULTS,
@@ -149,11 +150,25 @@ const native = {
 };
 
 const voiceWaiters = []; // resolvers waiting for the first list_voices answer
+// request_id -> finish() for in-flight cache_stats / clear_cache round-trips.
+const cacheWaiters = new Map();
 
 function settleVoiceWaiters(payload) {
   while (voiceWaiters.length) {
     const resolve = voiceWaiters.shift();
     resolve(payload);
+  }
+}
+
+function settleCacheWaiters(payload = { ok: false, error: 'host-disconnected' }) {
+  const waiters = [...cacheWaiters.values()];
+  cacheWaiters.clear();
+  for (const finish of waiters) {
+    try {
+      finish(payload);
+    } catch {
+      // resolve() wrappers never throw; settle all waiters regardless.
+    }
   }
 }
 
@@ -309,6 +324,7 @@ function markUnavailable(reason) {
   native.intentionalShutdown = false;
   clearReconnect();
   clearPingWatchdog();
+  settleCacheWaiters({ ok: false, error: native.lastError || 'host-disconnected' });
 
   const dying = native.activeRequest;
   native.activeRequest = null;
@@ -335,6 +351,7 @@ function markUnavailable(reason) {
 function onHostDisconnect() {
   const message = chrome.runtime.lastError?.message || '';
   clearPingWatchdog();
+  settleCacheWaiters({ ok: false, error: native.lastError || 'host-disconnected' });
   native.port = null;
   native.modelLoaded = false;
   native.protocol = null;
@@ -412,6 +429,15 @@ function onHostFrame(message) {
   // or `status` probe deadline is satisfied. Only a silent port trips it.
   native.attempts = 0;
   clearPingWatchdog();
+
+  // Cache protocol replies (including ok:false errors) answer the popup directly
+  // and must never be relayed to the offscreen document as read frames/errors.
+  if (typeof message.request_id === 'string' && cacheWaiters.has(message.request_id)) {
+    const finish = cacheWaiters.get(message.request_id);
+    cacheWaiters.delete(message.request_id);
+    finish(message);
+    return;
+  }
 
   if (message.type === 'pong') {
     rememberHostVersion(message);
@@ -527,6 +553,41 @@ function requestVoices(timeoutMs = 5_000) {
     voiceWaiters.push(finish);
     if (!postHost({ type: 'list_voices', request_id: newRequestId() })) {
       finish(failed('Không gửi được yêu cầu tới host'));
+    }
+  });
+}
+
+/** Run one cache protocol round-trip (`cache_stats` / `clear_cache`). Never throws. */
+function requestHostCache(hostType, timeoutMs = 5_000) {
+  const fail = (error) => ({
+    ok: false,
+    error: error || native.lastError || 'Host chưa sẵn sàng.',
+  });
+
+  if (!ensurePort()) return Promise.resolve(fail(native.lastError || 'Chưa kết nối được bộ đọc VieNeu.'));
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const requestId = newRequestId();
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cacheWaiters.delete(requestId);
+      resolve(
+        payload && typeof payload === 'object'
+          ? payload
+          : { ok: false, error: 'Phản hồi host không hợp lệ.' },
+      );
+    };
+    const timer = setTimeout(() => finish({ ok: false, error: 'Host không trả lời.' }), timeoutMs);
+    cacheWaiters.set(requestId, finish);
+    const request =
+      hostType === 'clear_cache'
+        ? { type: 'clear_cache', request_id: requestId }
+        : { type: 'cache_stats', request_id: requestId };
+    if (!postHost(request)) {
+      finish({ ok: false, error: native.lastError || 'Không gửi được yêu cầu tới host.' });
     }
   });
 }
@@ -659,6 +720,7 @@ function disconnectHost() {
   native.lastError = null;
   native.activeRequest = null;
   settleVoiceWaiters({ ok: false, voices: [], defaultVoice: DEFAULT_VOICE_ID, error: 'host-disconnected' });
+  settleCacheWaiters({ ok: false, error: 'host-disconnected' });
   // The next warm may target a fresh offscreen document, which needs the tone
   // started again.
   audioKeepAliveRequested = false;
@@ -1226,6 +1288,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.target !== TARGET.BACKGROUND) return false;
+
+  // Audio disk-cache questions from the popup (TEXT2SPEAK-18): routed to
+  // requestHostCache(), which asks the native host over its additive cache
+  // protocol messages (`cache_stats` / `clear_cache`).
+  if (message.type === CACHE_MSG.STATS || message.type === CACHE_MSG.CLEAR) {
+    if (!isExtensionPage(sender)) {
+      sendResponse({ ok: false, error: 'forbidden' });
+      return false;
+    }
+    const hostType = message.type === CACHE_MSG.CLEAR ? 'clear_cache' : 'cache_stats';
+    requestHostCache(hostType)
+      .then((response) => sendResponse(response))
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
 
   // Content scripts report whether their tab has a selection so the context
   // menu can enable/disable "Đọc đoạn đang chọn" (see syncContextMenuState).
