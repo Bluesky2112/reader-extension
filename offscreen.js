@@ -28,6 +28,7 @@ import {
 } from './lib/constants.js';
 import { PlaybackController, PLAYBACK_STATES, SpeechPlayer, SystemSpeaker } from './lib/playback.js';
 import { chunkForSpeech } from './lib/text.js';
+import { prepareSpeechText } from './lib/speech-rules.js';
 import { PROTOCOL, normaliseVoices } from './lib/native.js';
 
 // Chrome closes an idle offscreen document after ~30 s, which is harmless: the
@@ -752,8 +753,18 @@ async function handleSpeak(message) {
   const rate = clampRate(settings.rate);
   const voiceId = voiceOrDefault(settings.voiceId);
   const tabId = message.tabId ?? null;
-  const text = String(message.text ?? '').trim();
+  const rawText = String(message.text ?? '').trim();
 
+  if (!rawText) return { ok: false, error: 'Không có văn bản để đọc' };
+
+  // Shared pre-processing point for BOTH engines: the custom pronunciation
+  // dictionary first, then the built-in Vietnamese normalisation (unless
+  // `normalizeSpeech` is off). The settings snapshot is attached by the
+  // service worker; `DEFAULTS` supplies the fallbacks. Never log text here.
+  const text = prepareSpeechText(rawText, {
+    dictionary: settings.speechDictionary,
+    normalizeSpeech: settings.normalizeSpeech !== false,
+  });
   if (!text) return { ok: false, error: 'Không có văn bản để đọc' };
 
   cancelActive({ silent: true });

@@ -123,8 +123,10 @@ test('DEFAULTS: the documented settings shape', () => {
   assert.deepEqual(Object.keys(DEFAULTS).sort(), [
     'engine',
     'isEnabled',
+    'normalizeSpeech',
     'preload',
     'rate',
+    'speechDictionary',
     'systemVoiceName',
     'voiceId',
   ]);
@@ -135,6 +137,8 @@ test('DEFAULTS: the documented settings shape', () => {
   assert.equal(DEFAULTS.rate, 1.0);
   assert.equal(DEFAULTS.systemVoiceName, '', 'an empty system voice means "pick a Vietnamese one"');
   assert.equal(DEFAULTS.preload, true, 'the model should be warm at browser start');
+  assert.equal(DEFAULTS.normalizeSpeech, true, 'built-in Vietnamese normalisation is on by default');
+  assert.deepEqual(DEFAULTS.speechDictionary, [], 'the custom dictionary starts empty');
 });
 
 test('DEFAULTS.voiceId: the first voice of the local VieNeu install is "Adam bựa"', () => {

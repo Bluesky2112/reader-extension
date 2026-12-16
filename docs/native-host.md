@@ -130,3 +130,9 @@ Log phải có `prewarm imports ok`, `host start`, `model load ok … sr=48000` 
   câu. **Giới hạn VieNeu:** `10/2025` bị normalize đọc thành "mười năm hai nghìn không trăm
   hai mươi lăm"; muốn đọc đúng ngày tháng, viết "tháng 10 năm 2025" trong text trước khi gửi
   host (host không sửa text).
+- **Chuẩn hóa trước khi gửi host**: extension (`offscreen.js` → `lib/speech-rules.js`) đã áp
+  dụng từ điển phát âm tùy chỉnh rồi chuẩn hóa built-in (`10/2025` → "tháng mười năm hai nghìn
+  không trăm hai mươi lăm", `10/12/2025` → "ngày mười tháng mười hai năm ...", `14:30` → "mười
+  bốn giờ ba mươi", `%` → "phần trăm", `6,5` → "sáu phẩy năm") cho cả native host lẫn giọng hệ
+  điều hành; host vẫn không tự sửa text. Popup có toggle bật/tắt (mặc định bật) và textarea JSON
+  từ điển (`chrome.storage.sync`, tối đa 100 rule / 6000 byte). Không log text hay từ điển.

@@ -1,4 +1,9 @@
 import { DEFAULTS, DEFAULT_VOICE_ID, MSG, TARGET, clampRate } from './lib/constants.js';
+import {
+  addSpeechRule,
+  formatSpeechDictionary,
+  normalizeSpeechDictionary,
+} from './lib/speech-rules.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -18,11 +23,20 @@ const playbackDot = $('playbackDot');
 const playbackStatus = $('playbackStatus');
 const hostInfo = $('hostInfo');
 const docsLink = $('docsLink');
+const normalizeSpeechToggle = $('normalizeSpeechToggle');
+const normalizeSpeechHint = $('normalizeSpeechHint');
+const dictionaryText = $('dictionaryText');
+const dictionaryStatus = $('dictionaryStatus');
+const addDictionaryRuleButton = $('addDictionaryRule');
+const saveDictionaryButton = $('saveDictionary');
+const clearDictionaryButton = $('clearDictionary');
+const resetDictionaryButton = $('resetDictionary');
 
 let settings = { ...DEFAULTS };
 let voiceCatalogue = { voices: [], defaultVoice: DEFAULT_VOICE_ID };
 let hostState = { available: true, state: 'connecting', modelLoaded: false, lastError: '' };
 let playback = { state: 'idle', engine: null };
+let dictionaryDirty = false;
 
 const send = (payload) => chrome.runtime.sendMessage({ target: TARGET.BACKGROUND, ...payload });
 
@@ -42,6 +56,52 @@ function renderPreloadHint() {
   preloadHint.textContent = preloadToggle.checked
     ? 'Đang bật: model nạp sẵn khi trình duyệt khởi động để bấm là đọc ngay; host chiếm ~600–900 MB RAM khi ấm.'
     : 'Đang tắt: model chỉ nạp ở lần đọc đầu (chậm thêm vài giây); sau khi đọc xong, Chrome đóng audio host (~30 s) và RAM được trả lại.';
+}
+
+function renderNormalizeSpeechHint() {
+  normalizeSpeechHint.textContent = normalizeSpeechToggle.checked
+    ? 'Đang bật: ngày/tháng/năm (10/12/2025), giờ (14:30), % và số thập phân (6,5) được đổi thành chữ trước khi gửi engine.'
+    : 'Đang tắt: text gửi engine nguyên văn (từ điển phát âm vẫn được áp dụng).';
+}
+
+function setDictionaryStatus(message, tone = '') {
+  dictionaryStatus.textContent = message;
+  dictionaryStatus.className = tone ? `hint ${tone}` : 'hint';
+}
+
+function renderDictionary(rules) {
+  const normalized = normalizeSpeechDictionary(rules);
+  if (!normalized.ok) {
+    dictionaryText.value = formatSpeechDictionary([]);
+    dictionaryDirty = false;
+    setDictionaryStatus(`Từ điển đã lưu không hợp lệ: ${normalized.error}`, 'error');
+    return;
+  }
+  const list = normalized.rules;
+  dictionaryText.value = formatSpeechDictionary(list);
+  dictionaryDirty = false;
+  setDictionaryStatus(
+    list.length ? `Từ điển có ${list.length} rule.` : 'Từ điển trống.',
+    '',
+  );
+}
+
+function persistDictionary(rules) {
+  const normalized = normalizeSpeechDictionary(rules);
+  if (!normalized.ok) {
+    setDictionaryStatus(normalized.error, 'error');
+    return null;
+  }
+  const list = normalized.rules;
+  settings.speechDictionary = list;
+  chrome.storage.sync.set({ speechDictionary: list });
+  dictionaryText.value = formatSpeechDictionary(list);
+  dictionaryDirty = false;
+  setDictionaryStatus(
+    list.length ? `Đã lưu ${list.length} rule.` : 'Đã lưu từ điển trống.',
+    'ok',
+  );
+  return list;
 }
 
 function selectedVoiceId() {
@@ -211,6 +271,9 @@ function warmUp() {
   populateSystemVoices(settings.systemVoiceName);
   preloadToggle.checked = settings.preload !== false;
   renderPreloadHint();
+  normalizeSpeechToggle.checked = settings.normalizeSpeech !== false;
+  renderNormalizeSpeechHint();
+  renderDictionary(settings.speechDictionary);
   updateEngineHint();
   renderEngine();
   renderPlayback();
@@ -253,6 +316,51 @@ rateSlider.addEventListener('input', () => {
   chrome.storage.sync.set({ rate });
 });
 
+normalizeSpeechToggle.addEventListener('change', () => {
+  chrome.storage.sync.set({ normalizeSpeech: normalizeSpeechToggle.checked });
+  renderNormalizeSpeechHint();
+});
+
+dictionaryText.addEventListener('input', () => {
+  dictionaryDirty = true;
+  setDictionaryStatus('Có thay đổi chưa lưu - bấm Lưu để kiểm tra và áp dụng.', '');
+});
+
+saveDictionaryButton.addEventListener('click', () => {
+  persistDictionary(dictionaryText.value);
+});
+
+addDictionaryRuleButton.addEventListener('click', () => {
+  const parsed = normalizeSpeechDictionary(dictionaryText.value);
+  if (!parsed.ok) {
+    setDictionaryStatus(parsed.error, 'error');
+    return;
+  }
+  const added = addSpeechRule(parsed.rules, {
+    find: 'OpenAI',
+    replace: 'ô pần ai',
+    mode: 'literal',
+    wholeWord: true,
+    caseSensitive: false,
+  });
+  if (!added.ok) {
+    setDictionaryStatus(added.error, 'error');
+    return;
+  }
+  dictionaryText.value = formatSpeechDictionary(added.rules);
+  dictionaryDirty = true;
+  setDictionaryStatus('Đã thêm rule mẫu - sửa find/replace rồi bấm Lưu.', '');
+});
+
+clearDictionaryButton.addEventListener('click', () => {
+  persistDictionary([]);
+});
+
+resetDictionaryButton.addEventListener('click', () => {
+  const reset = persistDictionary(DEFAULTS.speechDictionary);
+  if (reset) setDictionaryStatus('Đã khôi phục từ điển mặc định (trống).', 'ok');
+});
+
 docsLink.addEventListener('click', (event) => {
   event.preventDefault();
   chrome.tabs.create({ url: chrome.runtime.getURL('docs/native-host.md') });
@@ -293,6 +401,18 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes.systemVoiceName) {
     settings.systemVoiceName = changes.systemVoiceName.newValue || '';
     systemVoiceSelect.value = settings.systemVoiceName;
+  }
+  if (changes.normalizeSpeech) {
+    normalizeSpeechToggle.checked = changes.normalizeSpeech.newValue !== false;
+    settings.normalizeSpeech = normalizeSpeechToggle.checked;
+    renderNormalizeSpeechHint();
+  }
+  if (changes.speechDictionary) {
+    const normalized = normalizeSpeechDictionary(changes.speechDictionary.newValue);
+    settings.speechDictionary = normalized.ok ? normalized.rules : [];
+    if (!dictionaryDirty && document.activeElement !== dictionaryText) {
+      renderDictionary(changes.speechDictionary.newValue);
+    }
   }
 });
 
