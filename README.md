@@ -597,6 +597,54 @@ Edge bằng `EDGE_BIN=...`, ép có cửa sổ bằng `E2E_HEADED=1`.
   không ghi đè settings. Trạng thái nút/ thông báo được điều khiển bởi
   `createQuickTestController()` theo event `playback`/`stopped`/`ended`/`error`.
 
+## Accessibility: đọc từ câu được click / từ con trỏ + cỡ chữ & theme popup (TEXT2SPEAK-21)
+
+- **Đọc từ đây (click câu/đoạn khi đang đọc trang)**:
+  - Khi một phiên đọc toàn trang đang hoạt động (`pageSession` + `speaking`), capture listener
+    `click` trên `document` (`onPageClick`) xác định đoạn chứa vị trí click bằng
+    `resolveCursorSegmentIndex()` (caret tại toạ độ click → node target → selection start, cùng
+    helper thuần trong `lib/article.js` và block `[article-helpers]` của `content.js`):
+    `findSegmentIndexForNode()`, `caretPositionAtPoint()` (`caretRangeFromPoint` rồi
+    `caretPositionFromPoint`), `findSegmentIndexForPosition()`, `selectionStartPosition()`.
+  - Click vào đoạn khác gọi `jumpToPageSegment(index)`: cập nhật `pageSession.index`, gọi
+    `speakPageSegment()` để **highlight đoạn mới** (`highlightSegment`), auto-scroll, lưu vị trí
+    mới; offscreen `handleSpeak()` tự huỷ im lặng câu cũ (`cancelActive({ silent: true })`) nên
+    vị trí cũ dừng sạch, không phát chồng và không sinh event `ended`/`stopped` giả.
+  - **Không cản click thường khi không ở chế độ đọc**: `onPageClick` return ngay nếu không có
+    `pageSession`/`speaking`; khi đang đọc, click vào link/form control (`a`, `button`, `input`,
+    `select`, `textarea`, `label`, `summary`, `details`, `video`, `audio`, `contenteditable`)
+    vẫn được để trình duyệt xử lý bình thường.
+  - Click vào chính nút nổi của extension (`#fb-reader-*`) bị bỏ qua; `Escape` vẫn dừng đọc.
+- **Đọc từ con trỏ**:
+  - Nút **Đọc từ con trỏ** (`#readFromCursorButton`) trong card *Đọc toàn trang* của popup gửi
+    command `read-from-cursor` tới content script frame 0 (iframe bỏ qua).
+  - `readFromCursor()` lấy vị trí con trỏ theo thứ tự: toạ độ click/cursor gần nhất
+    (`rememberPointer` trên `mousedown`/`mouseup` + `caretRangeFromPoint`/`caretPositionFromPoint`)
+    → selection start (`window.getSelection()`), fallback về **đầu đoạn chứa caret** (index của
+    đoạn được trả về và đọc từ đầu đoạn đó qua `startPageReading('start', index)`); nếu con trỏ
+    ngoài nội dung chính nhưng đang bôi đen văn bản thì đọc đoạn selection; không có gì thì toast
+    hướng dẫn. Vị trí cũ được dọn sạch (đổi `pageSession`/`endPageSession()` + offscreen huỷ im
+    lặng) và highlight/scroll cập nhật theo đoạn mới.
+- **Cỡ chữ & theme popup/options**:
+  - Settings dùng chung `popupFontSize` (mặc định **14 px**, clamp **12–20 px** bởi
+    `clampPopupFontSize`/`POPUP_FONT_LIMITS`) và `popupTheme` (`auto`/`light`/`dark`, mặc định
+    `auto`, `popupThemeOrDefault`); `resolvePopupTheme(theme, prefersDark)` chọn sáng/tối, với
+    `auto` theo `prefers-color-scheme` (`matchMedia('(prefers-color-scheme: dark)')`, cập nhật
+    live khi hệ điều hành đổi theme). Cả hai khóa nằm trong `DEFAULTS`, được validate/import/export
+    và migrate bởi `lib/settings.js`.
+  - **Popup** (`popup.html`/`popup.js`): card *Giao diện popup* có slider `#popupFontSize`
+    (12–20, step 1) + `#valPopupFontSize` và select `#popupTheme`; `applyPopupAppearance()` ghi
+    CSS variable `--popup-font-size` lên `<html>` và `data-theme="light|dark"`, lưu ngay vào
+    `chrome.storage.sync`; `storage.onChanged` đồng bộ từ options/import.
+  - **Options** (`options.html`/`options.js`): card *Giao diện popup* dùng chung hai khóa, lưu
+    ngay và áp dụng theme cho cả trang Cài đặt (`applyOptionsAppearance()` → `data-theme`); bảng
+    màu light/dark bằng CSS variables với độ tương phản chữ ≥ 4.5:1 (`--text`/`--muted`/`--accent`
+    trên `--bg`). Tùy chọn font/theme được thêm vào schema import/export/reset như mọi settings khác.
+- **Kiểm thử**: `tests/accessibility.test.js` phủ clamp/validate/import/export/migrate của
+  `popupFontSize`/`popupTheme`, `resolvePopupTheme` + contrast CSS của popup/options, helper
+  click/caret/selection trong block `[article-helpers]` (kèm parity với `lib/article.js`),
+  static pins cho click-to-read/read-from-cursor/popup/options/README; full `npm test` xanh.
+
 ## Lịch sử engine
 
 Bản 3.1.0 thay engine Piper/VITS WASM (một giọng Việt, tải model vào OPFS) bằng **native

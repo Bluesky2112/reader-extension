@@ -3,81 +3,142 @@
 <head>
   <meta charset="utf-8">
   <style>
-    :root { color-scheme: light; }
+    /* Light palette (default). Dark palette is applied via <html data-theme="dark">
+       resolved in popup.js from the popupTheme setting ('auto' follows
+       prefers-color-scheme). Colours are chosen for >= 4.5:1 text contrast. */
+    :root {
+      color-scheme: light;
+      --popup-font-size: 14px;
+      --bg: #ffffff;
+      --text: #202124;
+      --muted: #5f6368;
+      --accent: #1765cc;
+      --accent-contrast: #ffffff;
+      --border: #e6e6e6;
+      --divider: #eeeeee;
+      --card: #fafbfc;
+      --control-bg: #ffffff;
+      --control-border: #dadce0;
+      --control-hover: #f1f3f4;
+      --switch-off: #bdc1c6;
+      --switch-knob: #ffffff;
+      --ok: #1e8e3e;
+      --warn: #f9ab00;
+      --danger: #d93025;
+      --banner-bg: #fef7e0;
+      --banner-border: #f9ab00;
+      --banner-text: #7a4d00;
+      --badge-bg: #f1f3f4;
+      --badge-text: #5f6368;
+      --badge-warn-bg: #fce8e6;
+      --badge-warn-text: #a50e0e;
+      --code-bg: #f1f3f4;
+    }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #202124;
+      --text: #e8eaed;
+      --muted: #bdc1c6;
+      --accent: #8ab4f8;
+      --accent-contrast: #202124;
+      --border: #3c4043;
+      --divider: #3c4043;
+      --card: #2b2d30;
+      --control-bg: #303134;
+      --control-border: #5f6368;
+      --control-hover: #3c4043;
+      --switch-off: #5f6368;
+      --switch-knob: #e8eaed;
+      --ok: #81c995;
+      --warn: #fdd663;
+      --danger: #f28b82;
+      --banner-bg: #3c2f00;
+      --banner-border: #fdd663;
+      --banner-text: #fde293;
+      --badge-bg: #3c4043;
+      --badge-text: #e8eaed;
+      --badge-warn-bg: #5c1a16;
+      --badge-warn-text: #f6aea9;
+      --code-bg: #3c4043;
+    }
     body {
       width: 300px;
       margin: 0;
       padding: 14px;
-      font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
-      color: #202124;
-      background: #fff;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: var(--popup-font-size);
+      line-height: 1.45;
+      color: var(--text);
+      background: var(--bg);
     }
-    h1 { margin: 0 0 10px; font-size: 15px; }
+    h1 { margin: 0 0 10px; font-size: calc(var(--popup-font-size) + 2px); }
     .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .switch-container {
       display: flex; align-items: center; justify-content: space-between;
-      padding-bottom: 10px; margin-bottom: 4px; border-bottom: 1px solid #eee;
+      padding-bottom: 10px; margin-bottom: 4px; border-bottom: 1px solid var(--divider);
     }
     .switch { position: relative; display: inline-block; width: 40px; height: 22px; flex: none; }
     .switch input { opacity: 0; width: 0; height: 0; }
-    .snap { position: absolute; inset: 0; background: #ccc; border-radius: 22px; transition: .2s; cursor: pointer; }
+    .snap { position: absolute; inset: 0; background: var(--switch-off); border-radius: 22px; transition: .2s; cursor: pointer; }
     .snap::before {
       content: ""; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px;
-      background: #fff; border-radius: 50%; transition: .2s;
+      background: var(--switch-knob); border-radius: 50%; transition: .2s;
     }
-    input:checked + .snap { background: #1a73e8; }
+    input:checked + .snap { background: var(--accent); }
     input:checked + .snap::before { transform: translateX(18px); }
-    label.field { display: block; margin: 12px 0 5px; font-weight: 600; font-size: 12px; }
-    select { width: 100%; box-sizing: border-box; padding: 5px 6px; font: inherit; }
-    input[type="range"] { width: 100%; box-sizing: border-box; }
-    .value { font-weight: 400; color: #1a73e8; }
-    .hint { color: #5f6368; font-size: 11.5px; margin-top: 4px; }
-    .card { margin-top: 8px; padding: 9px 10px; border: 1px solid #e6e6e6; border-radius: 8px; background: #fafbfc; }
+    label.field { display: block; margin: 12px 0 5px; font-weight: 600; font-size: 0.92em; }
+    select { width: 100%; box-sizing: border-box; padding: 5px 6px; font: inherit; color: var(--text); background: var(--control-bg); border: 1px solid var(--control-border); border-radius: 4px; }
+    input[type="range"] { width: 100%; box-sizing: border-box; accent-color: var(--accent); }
+    .value { font-weight: 400; color: var(--accent); }
+    .hint { color: var(--muted); font-size: 0.88em; margin-top: 4px; }
+    .card { margin-top: 8px; padding: 9px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); }
     .switch-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; }
-    .switch-row .label { font-weight: 600; font-size: 12px; }
-    .status-line { display: flex; align-items: center; gap: 6px; font-size: 12px; }
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: #9aa0a6; flex: none; }
-    .dot.ready { background: #1e8e3e; }
-    .dot.busy { background: #f9ab00; }
-    .dot.error { background: #d93025; }
-    a { color: #1a73e8; font-size: 11.5px; text-decoration: none; }
-    .shortcut-title { font-weight: 600; font-size: 12px; margin-bottom: 5px; }
-    .shortcut-list { list-style: none; margin: 0; padding: 0; font-size: 12px; }
+    .switch-row .label { font-weight: 600; font-size: 0.92em; }
+    .status-line { display: flex; align-items: center; gap: 6px; font-size: 0.92em; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+    .dot.ready { background: var(--ok); }
+    .dot.busy { background: var(--warn); }
+    .dot.error { background: var(--danger); }
+    a { color: var(--accent); font-size: 0.88em; text-decoration: none; }
+    .shortcut-title { font-weight: 600; font-size: 0.92em; margin-bottom: 5px; }
+    .shortcut-list { list-style: none; margin: 0; padding: 0; font-size: 0.92em; }
     .shortcut-list li { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; }
     kbd {
-      font: 11px/1.2 ui-monospace, Consolas, monospace; background: #f1f3f4;
-      border: 1px solid #dadce0; border-radius: 4px; padding: 1px 5px; white-space: nowrap;
+      font: 11px/1.2 ui-monospace, Consolas, monospace; background: var(--code-bg); color: var(--text);
+      border: 1px solid var(--control-border); border-radius: 4px; padding: 1px 5px; white-space: nowrap;
     }
     code { font: 11px/1.2 ui-monospace, Consolas, monospace; }
     textarea {
       width: 100%; box-sizing: border-box; margin-top: 6px; padding: 6px;
       font: 11px/1.35 ui-monospace, Consolas, monospace; resize: vertical;
+      color: var(--text); background: var(--control-bg); border: 1px solid var(--control-border); border-radius: 4px;
     }
     .button-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
     .button-row button {
-      font: inherit; font-size: 11.5px; padding: 4px 7px; border: 1px solid #dadce0;
-      border-radius: 6px; background: #fff; color: #202124; cursor: pointer;
+      font: inherit; font-size: 0.9em; padding: 4px 7px; border: 1px solid var(--control-border);
+      border-radius: 6px; background: var(--control-bg); color: var(--text); cursor: pointer;
     }
-    .button-row button:hover { background: #f1f3f4; }
-    .hint.error { color: #d93025; }
-    .hint.ok { color: #1e8e3e; }
+    .button-row button:hover { background: var(--control-hover); }
+    .button-row button:disabled { opacity: 0.55; cursor: default; }
+    .hint.error { color: var(--danger); }
+    .hint.ok { color: var(--ok); }
     .banner {
-      margin: 0 0 10px; padding: 8px 10px; border: 1px solid #f9ab00;
-      border-radius: 8px; background: #fef7e0; color: #7a4d00; font-size: 12px;
+      margin: 0 0 10px; padding: 8px 10px; border: 1px solid var(--banner-border);
+      border-radius: 8px; background: var(--banner-bg); color: var(--banner-text); font-size: 0.92em;
     }
     .banner strong { display: block; margin-bottom: 2px; }
     .badge {
       display: inline-block; padding: 1px 6px; border-radius: 999px;
-      font-size: 10.5px; font-weight: 600; background: #f1f3f4; color: #5f6368;
+      font-size: 0.8em; font-weight: 600; background: var(--badge-bg); color: var(--badge-text);
     }
-    .badge.warn { background: #fce8e6; color: #a50e0e; }
+    .badge.warn { background: var(--badge-warn-bg); color: var(--badge-warn-text); }
     details.advanced {
-      margin-top: 12px; padding: 8px 10px; border: 1px solid #e6e6e6;
-      border-radius: 8px; background: #fafbfc;
+      margin-top: 12px; padding: 8px 10px; border: 1px solid var(--border);
+      border-radius: 8px; background: var(--card);
     }
-    details.advanced > summary { cursor: pointer; font-weight: 600; font-size: 12px; }
+    details.advanced > summary { cursor: pointer; font-weight: 600; font-size: 0.92em; }
     details.advanced[open] > summary { margin-bottom: 8px; }
-    footer { margin-top: 12px; padding-top: 9px; border-top: 1px solid #eee; color: #5f6368; font-size: 11px; }
+    footer { margin-top: 12px; padding-top: 9px; border-top: 1px solid var(--divider); color: var(--muted); font-size: 0.85em; }
   </style>
 </head>
 <body>
@@ -127,12 +188,31 @@
     <div class="shortcut-title">Đọc toàn trang</div>
     <div class="button-row">
       <button type="button" id="readPageButton">Đọc trang này</button>
+      <button type="button" id="readFromCursorButton" title="Đọc tiếp từ vị trí con trỏ hoặc đoạn đang chọn">Đọc từ con trỏ</button>
       <button type="button" id="resumePageButton" hidden>Tiếp tục đọc từ đoạn đã dừng</button>
       <button type="button" id="restartPageButton" hidden>Đọc từ đầu</button>
       <button type="button" id="clearPagePositionButton" hidden>Xóa vị trí đã lưu</button>
       <button type="button" id="exportPageButton">Tải WAV trang này</button>
     </div>
     <div class="hint" id="pageReadHint" role="status"></div>
+    <div class="hint" id="pageReadCursorHint">
+      Đang đọc trang: click vào câu/đoạn để đọc tiếp từ đó (highlight cập nhật theo).
+    </div>
+  </div>
+
+  <div class="card" id="appearanceCard">
+    <div class="shortcut-title">Giao diện popup</div>
+    <label class="field" for="popupFontSize">Cỡ chữ popup: <span class="value" id="valPopupFontSize">14</span> px</label>
+    <input type="range" id="popupFontSize" min="12" max="20" step="1" value="14">
+    <label class="field" for="popupTheme">Theme popup</label>
+    <select id="popupTheme">
+      <option value="auto">Tự động (theo hệ thống)</option>
+      <option value="light">Sáng</option>
+      <option value="dark">Tối</option>
+    </select>
+    <div class="hint">
+      Cỡ chữ 12–20 px và theme sáng/tối/tự động (theo prefers-color-scheme); lưu vào settings và áp dụng ngay cho popup; trang Cài đặt dùng chung hai tùy chọn này.
+    </div>
   </div>
 
   <div class="card" id="quickTestCard">

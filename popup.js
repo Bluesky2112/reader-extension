@@ -7,8 +7,11 @@ import {
   PAUSE_DEFAULTS,
   TARGET,
   clampPause,
+  clampPopupFontSize,
   clampRate,
   evaluateHostVersion,
+  popupThemeOrDefault,
+  resolvePopupTheme,
 } from './lib/constants.js';
 import {
   addSpeechRule,
@@ -64,11 +67,15 @@ const saveDictionaryButton = $('saveDictionary');
 const clearDictionaryButton = $('clearDictionary');
 const resetDictionaryButton = $('resetDictionary');
 const readPageButton = $('readPageButton');
+const readFromCursorButton = $('readFromCursorButton');
 const resumePageButton = $('resumePageButton');
 const restartPageButton = $('restartPageButton');
 const clearPagePositionButton = $('clearPagePositionButton');
 const exportPageButton = $('exportPageButton');
 const pageReadHint = $('pageReadHint');
+const popupFontSizeSlider = $('popupFontSize');
+const popupFontSizeLabel = $('valPopupFontSize');
+const popupThemeSelect = $('popupTheme');
 const cacheSize = $('cacheSize');
 const clearAudioCacheButton = $('clearAudioCache');
 const cacheStatus = $('cacheStatus');
@@ -581,12 +588,40 @@ function activePageUrl() {
   return normalizePageUrl(pageTabUrl);
 }
 
+// Popup appearance (TEXT2SPEAK-21): font size 12-20px and light/dark/auto
+// theme. 'auto' follows prefers-color-scheme; both settings persist in
+// chrome.storage.sync and are shared with the options page.
+function systemPrefersDark() {
+  try {
+    return (
+      typeof globalThis.matchMedia === 'function' &&
+      globalThis.matchMedia('(prefers-color-scheme: dark)').matches === true
+    );
+  } catch {
+    return false;
+  }
+}
+
+function applyPopupAppearance(next = settings) {
+  const size = clampPopupFontSize(next.popupFontSize);
+  const theme = popupThemeOrDefault(next.popupTheme);
+  const root = document.documentElement;
+  if (root) {
+    root.style.setProperty('--popup-font-size', `${size}px`);
+    root.dataset.theme = resolvePopupTheme(theme, systemPrefersDark());
+  }
+  if (popupFontSizeSlider) popupFontSizeSlider.value = String(size);
+  if (popupFontSizeLabel) popupFontSizeLabel.textContent = String(size);
+  if (popupThemeSelect) popupThemeSelect.value = theme;
+}
+
 function renderPageReadState(notice = '') {
   if (!readPageButton || !pageReadHint) return;
   const url = activePageUrl();
   const saved = url ? getSavedPosition(positionStore, url) : null;
   const readable = Boolean(url) && Boolean(pageTab) && typeof pageTab.id === 'number';
   readPageButton.disabled = !readable;
+  if (readFromCursorButton) readFromCursorButton.disabled = !readable;
   if (exportPageButton) exportPageButton.disabled = !readable;
   resumePageButton.hidden = !saved;
   restartPageButton.hidden = !saved;
@@ -645,6 +680,25 @@ async function sendReadPageCommand(mode) {
   }
 }
 
+async function sendReadFromCursorCommand() {
+  if (!pageTab || typeof pageTab.id !== 'number') {
+    renderPageReadState();
+    return;
+  }
+  try {
+    await chrome.tabs.sendMessage(
+      pageTab.id,
+      { target: TARGET.UI, type: 'command', action: 'read-from-cursor' },
+      { frameId: 0 },
+    );
+    renderPageReadState('Đang đọc từ vị trí con trỏ hoặc đoạn đang chọn…');
+  } catch {
+    renderPageReadState(
+      'Không đọc được từ con trỏ: trình duyệt chặn extension trên trang nội bộ hoặc trang chưa tải xong.',
+    );
+  }
+}
+
 async function sendExportPageCommand() {
   if (!pageTab || typeof pageTab.id !== 'number') {
     renderPageReadState();
@@ -685,6 +739,9 @@ async function clearPagePosition() {
 (async function init() {
   settings = { ...DEFAULTS, ...(await chrome.storage.sync.get(DEFAULTS)) };
   settings = { ...settings, ...(await chrome.storage.sync.get(PAUSE_DEFAULTS)) };
+  settings.popupFontSize = clampPopupFontSize(settings.popupFontSize);
+  settings.popupTheme = popupThemeOrDefault(settings.popupTheme);
+  applyPopupAppearance(settings);
 
   enableToggle.checked = settings.isEnabled;
   engineSelect.value = ['auto', 'native', 'system'].includes(settings.engine)
@@ -720,6 +777,39 @@ async function clearPagePosition() {
 readPageButton.addEventListener('click', () => {
   sendReadPageCommand('start');
 });
+
+if (readFromCursorButton) {
+  readFromCursorButton.addEventListener('click', () => {
+    sendReadFromCursorCommand();
+  });
+}
+
+if (popupFontSizeSlider) {
+  popupFontSizeSlider.addEventListener('input', () => {
+    const popupFontSize = clampPopupFontSize(popupFontSizeSlider.value);
+    settings.popupFontSize = popupFontSize;
+    applyPopupAppearance(settings);
+    chrome.storage.sync.set({ popupFontSize });
+  });
+}
+
+if (popupThemeSelect) {
+  popupThemeSelect.addEventListener('change', () => {
+    const popupTheme = popupThemeOrDefault(popupThemeSelect.value);
+    settings.popupTheme = popupTheme;
+    applyPopupAppearance(settings);
+    chrome.storage.sync.set({ popupTheme });
+  });
+}
+
+try {
+  const colorScheme = globalThis.matchMedia?.('(prefers-color-scheme: dark)');
+  colorScheme?.addEventListener?.('change', () => {
+    if (popupThemeOrDefault(settings.popupTheme) === 'auto') applyPopupAppearance(settings);
+  });
+} catch {
+  // ignore browsers without matchMedia events
+}
 
 resumePageButton.addEventListener('click', () => {
   sendReadPageCommand('resume');
@@ -915,6 +1005,14 @@ chrome.storage.onChanged.addListener((changes, area) => {
     settings.rate = rate;
     rateSlider.value = rate;
     rateLabel.textContent = Number(rate).toFixed(1);
+  }
+  if (changes.popupFontSize) {
+    settings.popupFontSize = clampPopupFontSize(changes.popupFontSize.newValue);
+    applyPopupAppearance(settings);
+  }
+  if (changes.popupTheme) {
+    settings.popupTheme = popupThemeOrDefault(changes.popupTheme.newValue);
+    applyPopupAppearance(settings);
   }
   if (changes.voiceId) {
     settings.voiceId = changes.voiceId.newValue || DEFAULT_VOICE_ID;
