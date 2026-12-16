@@ -19,6 +19,567 @@
   const MAX_TEXT_LENGTH = 20_000;
   const CONTENT_VERSION = '3.1.0';
 
+  // [article-helpers:start]
+  // Self-contained page-reading helpers (TEXT2SPEAK-15): main-content
+  // extraction, CSS Custom Highlight + overlay fallback, auto-scroll and the
+  // URL/saved-position pure helpers. content.js cannot import lib/article.js
+  // (classic content script), so tests extract this block and pin it against
+  // lib/article.js.
+  const ARTICLE_LIMITS = { maxChars: 20000, maxBlocks: 500, minCandidateChars: 80, anchorLength: 60 };
+  const MAX_SAVED_POSITIONS = 100;
+  const READING_POSITIONS_KEY = 'readingPositions';
+  const HIGHLIGHT_NAME = 'read-aloud-current';
+  const HIGHLIGHT_STYLE_ID = 'fb-reader-highlight-style';
+  const HIGHLIGHT_OVERLAY_ID = 'fb-reader-highlight-overlay';
+  const MAX_HIGHLIGHT_RECTS = 40;
+  const PAGE_NOISE_TAGS = [
+    'script', 'style', 'noscript', 'template', 'iframe', 'svg', 'canvas', 'form',
+    'button', 'select', 'textarea', 'input', 'nav', 'aside', 'footer', 'dialog', 'menu',
+  ];
+  const PAGE_NOISE_ROLES = [
+    'navigation', 'complementary', 'contentinfo', 'banner', 'search', 'dialog', 'menu', 'menubar',
+  ];
+  const PAGE_NOISE_TOKEN_PATTERN =
+    /(?:^|[\s_-])(?:ad|ads|advert|advertisement|advertising|adsbygoogle|sponsor|sponsored|promo|promotion|banner|newsletter|social|share|sharing|related|recommended|comments?|sidebar|cookie|popup|modal|subscribe|breadcrumb|breadcrumbs|pagination|pager|toolbar|widget)(?:[\s_-]|$)/i;
+  const PAGE_BLOCK_TAGS = [
+    'p', 'div', 'section', 'article', 'main', 'header', 'footer', 'aside', 'nav', 'form',
+    'figure', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'ul', 'ol', 'blockquote', 'pre',
+    'td', 'th', 'table', 'tbody', 'thead', 'tr', 'dd', 'dt', 'figcaption', 'body',
+  ];
+  const PAGE_CANDIDATE_SELECTOR =
+    'article, main, [role="main"], [itemprop="articleBody"], [class*="article"], [class*="content"], [class*="post"], [class*="entry"], [class*="markdown"], [class*="prose"], [id*="article"], [id*="content"], [id*="main"]';
+  const PAGE_HIDDEN_STYLE_PATTERN = /display\s*:\s*none|visibility\s*:\s*hidden/i;
+
+  function normalizeBlockText(value) {
+    return String(value ?? '')
+      .replace(/\u00a0/g, ' ')
+      .replace(/\r\n?/g, '\n')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function truncateBlockText(text, maxChars) {
+    const normalized = normalizeBlockText(text);
+    const rawLimit = maxChars === undefined ? ARTICLE_LIMITS.maxChars : Number(maxChars);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 0;
+    if (normalized.length <= limit) return { text: normalized, truncated: false };
+    if (limit <= 0) return { text: '', truncated: true };
+    const cut = normalized.slice(0, limit);
+    const lastSpace = cut.lastIndexOf(' ');
+    return { text: (lastSpace > 0 ? cut.slice(0, lastSpace) : cut).trim(), truncated: true };
+  }
+
+  function computeSegmentOffsets(texts) {
+    let offset = 0;
+    return (Array.isArray(texts) ? texts : []).map((text) => {
+      const current = offset;
+      const length = String(text ?? '').length;
+      offset = current + length + 1;
+      return current;
+    });
+  }
+
+  function normalizeAnchorText(text) {
+    return String(text ?? '')
+      .replace(/\u00a0/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  }
+
+  function anchorForText(text, maxLength) {
+    const raw = Number(maxLength);
+    const limit = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : ARTICLE_LIMITS.anchorLength;
+    return normalizeAnchorText(text).slice(0, limit).trimEnd();
+  }
+
+  function anchorsMatch(a, b) {
+    const left = normalizeAnchorText(a);
+    const right = normalizeAnchorText(b);
+    if (!left || !right) return false;
+    if (left === right) return true;
+    const shorter = left.length <= right.length ? left : right;
+    const longer = left.length <= right.length ? right : left;
+    return shorter.length >= 12 && longer.startsWith(shorter);
+  }
+
+  function resolveResumeIndex(saved, anchors) {
+    if (!saved || !Array.isArray(anchors) || anchors.length === 0) return 0;
+    const anchor = typeof saved.anchor === 'string' ? saved.anchor : '';
+    const index = Number(saved.index);
+    if (Number.isInteger(index) && index >= 0 && index < anchors.length && anchorsMatch(anchors[index], anchor)) {
+      return index;
+    }
+    if (anchor) {
+      for (let position = 0; position < anchors.length; position += 1) {
+        if (anchorsMatch(anchors[position], anchor)) return position;
+      }
+    }
+    return 0;
+  }
+
+  function normalizePageUrl(rawUrl) {
+    const text = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+    if (!text) return '';
+    let parsed;
+    try {
+      parsed = new URL(text);
+    } catch {
+      return '';
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    parsed.hash = '';
+    return parsed.href;
+  }
+
+  function prunePositionStore(store, maxEntries) {
+    const entries = Object.entries(store && typeof store === 'object' && !Array.isArray(store) ? store : {})
+      .filter(([key, value]) => typeof key === 'string' && key.length > 0 && value && typeof value === 'object');
+    entries.sort((a, b) => (Number(b[1].updatedAt) || 0) - (Number(a[1].updatedAt) || 0));
+    const wanted = Number(maxEntries);
+    const limit = Number.isInteger(wanted) && wanted > 0 ? wanted : MAX_SAVED_POSITIONS;
+    const result = {};
+    for (const [key, value] of entries.slice(0, limit)) result[key] = value;
+    return result;
+  }
+
+  function isNoiseTag(tag) {
+    return PAGE_NOISE_TAGS.includes(String(tag ?? '').toLowerCase());
+  }
+
+  function isNoiseRole(role) {
+    return PAGE_NOISE_ROLES.includes(String(role ?? '').toLowerCase());
+  }
+
+  function isAdLikeText(value) {
+    const text = String(value ?? '');
+    if (!text) return false;
+    return PAGE_NOISE_TOKEN_PATTERN.test(text);
+  }
+
+  function isNoiseElementDescriptor(descriptor) {
+    const source = descriptor && typeof descriptor === 'object' ? descriptor : {};
+    if (isNoiseTag(source.tag)) return true;
+    if (isNoiseRole(source.role)) return true;
+    if (source.hidden === true) return true;
+    if (String(source.ariaHidden ?? '').toLowerCase() === 'true') return true;
+    if (PAGE_HIDDEN_STYLE_PATTERN.test(String(source.style ?? ''))) return true;
+    if (isAdLikeText(source.id) || isAdLikeText(source.className)) return true;
+    return false;
+  }
+
+  function scoreCandidate(candidate) {
+    const source = candidate && typeof candidate === 'object' ? candidate : {};
+    const tag = String(source.tag ?? '').toLowerCase();
+    const role = String(source.role ?? '').toLowerCase();
+    const textLength = Math.max(0, Number(source.textLength) || 0);
+    const linkTextLength = Math.max(0, Number(source.linkTextLength) || 0);
+    const paragraphCount = Math.max(0, Number(source.paragraphCount) || 0);
+    let score = textLength - linkTextLength * 2 + paragraphCount * 20;
+    if (tag === 'article') score += 300;
+    else if (tag === 'main' || role === 'main') score += 250;
+    if (source.hasArticleBody === true) score += 200;
+    return Math.max(0, Math.round(score));
+  }
+
+  function pickMainCandidate(candidates) {
+    if (!Array.isArray(candidates)) return -1;
+    let bestIndex = -1;
+    let bestScore = 0;
+    candidates.forEach((candidate, index) => {
+      if (!candidate || typeof candidate !== 'object') return;
+      const textLength = Number(candidate.textLength) || 0;
+      if (textLength < ARTICLE_LIMITS.minCandidateChars) return;
+      const score = typeof candidate.score === 'number' ? candidate.score : scoreCandidate(candidate);
+      if (score > bestScore) {
+        bestIndex = index;
+        bestScore = score;
+      }
+    });
+    return bestIndex;
+  }
+
+  function supportsCssHighlights(env) {
+    const source = env || {};
+    try {
+      return Boolean(
+        source.CSS &&
+          source.CSS.highlights &&
+          typeof source.Highlight === 'function' &&
+          typeof source.CSS.highlights.set === 'function',
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function usableRect(rect) {
+    if (!rect || typeof rect !== 'object') return null;
+    const left = Number(rect.left);
+    const top = Number(rect.top);
+    const rightValue = Number(rect.right);
+    const bottomValue = Number(rect.bottom);
+    const width = Number.isFinite(Number(rect.width)) ? Number(rect.width) : rightValue - left;
+    const height = Number.isFinite(Number(rect.height)) ? Number(rect.height) : bottomValue - top;
+    if (![left, top, width, height].every(Number.isFinite)) return null;
+    if (width <= 0 || height <= 0) return null;
+    return { left, top, width, height, right: left + width, bottom: top + height };
+  }
+
+  function shouldScrollIntoView(rect, viewport, marginRatio) {
+    const usable = usableRect(rect);
+    if (!usable) return false;
+    const viewTop = Number(viewport && viewport.top !== undefined ? viewport.top : 0);
+    const viewBottom = Number(viewport && viewport.bottom);
+    if (!Number.isFinite(viewTop) || !Number.isFinite(viewBottom) || viewBottom <= viewTop) return false;
+    const height = viewBottom - viewTop;
+    const rawRatio = Number(marginRatio);
+    const ratio = Number.isFinite(rawRatio) ? Math.min(0.4, Math.max(0, rawRatio)) : 0.08;
+    const margin = ratio * height;
+    const safeTop = viewTop + margin;
+    const safeBottom = viewBottom - margin;
+    return usable.top < safeTop || usable.bottom > safeBottom;
+  }
+
+  function domTagName(el) {
+    return String((el && (el.tagName || el.nodeName)) || '').toLowerCase();
+  }
+
+  function elementAttr(el, name) {
+    try {
+      if (!el || typeof el.getAttribute !== 'function') return '';
+      const value = el.getAttribute(name);
+      return value == null ? '' : String(value);
+    } catch {
+      return '';
+    }
+  }
+
+  function elementClassName(el) {
+    if (!el) return '';
+    if (typeof el.className === 'string') return el.className;
+    return elementAttr(el, 'class');
+  }
+
+  function isNoiseElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    return isNoiseElementDescriptor({
+      tag: domTagName(el),
+      role: elementAttr(el, 'role'),
+      id: String(el.id || elementAttr(el, 'id') || ''),
+      className: elementClassName(el),
+      hidden: typeof el.hasAttribute === 'function' ? el.hasAttribute('hidden') : false,
+      ariaHidden: elementAttr(el, 'aria-hidden'),
+      style: elementAttr(el, 'style'),
+    });
+  }
+
+  function chooseArticleRoot(doc) {
+    const body = doc.body || doc.documentElement;
+    if (!body) return null;
+    let nodes = [];
+    try {
+      nodes = typeof doc.querySelectorAll === 'function'
+        ? Array.from(doc.querySelectorAll(PAGE_CANDIDATE_SELECTOR)).slice(0, 40)
+        : [];
+    } catch {
+      nodes = [];
+    }
+    const candidates = [];
+    for (const el of nodes) {
+      if (!el || el.nodeType !== 1 || isNoiseElement(el)) continue;
+      const textLength = normalizeBlockText(el.textContent || '').length;
+      if (!textLength) continue;
+      let linkTextLength = 0;
+      try {
+        const links = typeof el.querySelectorAll === 'function' ? Array.from(el.querySelectorAll('a')) : [];
+        for (const link of links) linkTextLength += normalizeBlockText(link.textContent || '').length;
+      } catch {
+        linkTextLength = 0;
+      }
+      let paragraphCount = 0;
+      try {
+        paragraphCount = typeof el.querySelectorAll === 'function' ? el.querySelectorAll('p').length : 0;
+      } catch {
+        paragraphCount = 0;
+      }
+      const candidate = {
+        tag: domTagName(el),
+        role: elementAttr(el, 'role'),
+        textLength,
+        linkTextLength,
+        paragraphCount,
+        hasArticleBody: elementAttr(el, 'itemprop').toLowerCase() === 'articlebody',
+      };
+      candidate.score = scoreCandidate(candidate);
+      candidate.el = el;
+      candidates.push(candidate);
+    }
+    const best = pickMainCandidate(candidates);
+    if (best >= 0) return candidates[best].el;
+    return body;
+  }
+
+  function collectLeafTextParts(el, parts) {
+    const nodes = el && el.childNodes ? Array.from(el.childNodes) : [];
+    for (const node of nodes) {
+      if (!node) continue;
+      if (node.nodeType === 3) {
+        const value = String(node.nodeValue ?? node.data ?? '');
+        if (value) parts.push({ node, text: value });
+        continue;
+      }
+      if (node.nodeType !== 1) continue;
+      if (isNoiseElement(node)) continue;
+      if (domTagName(node) === 'br') {
+        parts.push({ node: null, text: ' ' });
+        continue;
+      }
+      collectLeafTextParts(node, parts);
+    }
+  }
+
+  function extractMainContent(doc) {
+    if (!doc || typeof doc !== 'object') return { segments: [], text: '', truncated: false };
+    const root = chooseArticleRoot(doc);
+    if (!root) return { segments: [], text: '', truncated: false };
+    const segments = [];
+    let offsetCursor = 0;
+    let truncated = false;
+
+    function addLeafBlock(el) {
+      if (!el || truncated) return;
+      if (segments.length >= ARTICLE_LIMITS.maxBlocks) {
+        truncated = true;
+        return;
+      }
+      const remaining = ARTICLE_LIMITS.maxChars - offsetCursor;
+      if (remaining <= 0) {
+        truncated = true;
+        return;
+      }
+      const parts = [];
+      collectLeafTextParts(el, parts);
+      const raw = parts.map((part) => part.text).join('');
+      const normalized = normalizeBlockText(raw);
+      if (!normalized) return;
+      const cut = truncateBlockText(normalized, remaining);
+      if (!cut.text) {
+        truncated = true;
+        return;
+      }
+      if (cut.truncated) truncated = true;
+      const realParts = parts.filter((part) => part.node && part.text.length > 0);
+      if (!realParts.length) return;
+      const first = realParts[0];
+      const last = realParts[realParts.length - 1];
+      const offset = offsetCursor;
+      segments.push({
+        text: cut.text,
+        offset,
+        anchor: anchorForText(cut.text),
+        element: el,
+        startNode: first.node,
+        startOffset: 0,
+        endNode: last.node,
+        endOffset: last.text.length,
+      });
+      offsetCursor = offset + cut.text.length + 1;
+    }
+
+    function hasBlockChild(el) {
+      const children = el.childNodes || [];
+      for (const child of Array.from(children)) {
+        if (!child || child.nodeType !== 1) continue;
+        if (PAGE_BLOCK_TAGS.includes(domTagName(child))) return true;
+      }
+      return false;
+    }
+
+    function visit(el) {
+      if (!el || truncated) return;
+      if (el.nodeType !== 1) return;
+      if (isNoiseElement(el)) return;
+      const tag = domTagName(el);
+      if (tag === 'br') return;
+      if (!PAGE_BLOCK_TAGS.includes(tag)) {
+        for (const child of Array.from(el.childNodes || [])) visit(child);
+        return;
+      }
+      if (hasBlockChild(el)) {
+        for (const child of Array.from(el.childNodes || [])) visit(child);
+        return;
+      }
+      addLeafBlock(el);
+    }
+
+    visit(root);
+    if (!segments.length) addLeafBlock(root);
+    const text = segments.map((segment) => segment.text).join('\n');
+    return { segments, text, truncated };
+  }
+
+  function createSegmentRange(doc, segment) {
+    if (!doc || !segment || typeof doc.createRange !== 'function') return null;
+    if (!segment.startNode || !segment.endNode) return null;
+    try {
+      const range = doc.createRange();
+      range.setStart(segment.startNode, Number(segment.startOffset) || 0);
+      range.setEnd(segment.endNode, Number(segment.endOffset) || 0);
+      return range;
+    } catch {
+      return null;
+    }
+  }
+
+  let highlightOverlay = null;
+  let highlightOverlaySegment = null;
+  let highlightOverlayRange = null;
+
+  function injectHighlightStyle(doc) {
+    if (!doc || typeof doc.createElement !== 'function' || typeof doc.getElementById !== 'function') return;
+    if (doc.getElementById(HIGHLIGHT_STYLE_ID)) return;
+    const style = doc.createElement('style');
+    style.id = HIGHLIGHT_STYLE_ID;
+    style.textContent = `::highlight(${HIGHLIGHT_NAME}) { background-color: rgba(26, 115, 232, 0.28); }`;
+    const parent = doc.head || doc.documentElement;
+    if (parent && typeof parent.appendChild === 'function') parent.appendChild(style);
+  }
+
+  function clearHighlight(options = {}) {
+    const doc = options.doc || document;
+    const env = options.env || globalThis;
+    try {
+      if (env && env.CSS && env.CSS.highlights && typeof env.CSS.highlights.delete === 'function') {
+        env.CSS.highlights.delete(HIGHLIGHT_NAME);
+      }
+    } catch {
+      // ignore a registry that refuses deletion
+    }
+    try {
+      if (highlightOverlay && typeof highlightOverlay.remove === 'function') highlightOverlay.remove();
+      else if (highlightOverlay && highlightOverlay.parentNode) highlightOverlay.parentNode.removeChild(highlightOverlay);
+    } catch {
+      // ignore an overlay already removed by the page
+    }
+    highlightOverlay = null;
+    highlightOverlaySegment = null;
+    highlightOverlayRange = null;
+  }
+
+  function segmentClientRects(segment, range) {
+    const rects = [];
+    try {
+      const raw = range && typeof range.getClientRects === 'function' ? Array.from(range.getClientRects()) : [];
+      for (const rect of raw) {
+        const usable = usableRect(rect);
+        if (usable) rects.push(usable);
+        if (rects.length >= MAX_HIGHLIGHT_RECTS) break;
+      }
+    } catch {
+      // fall through to the element rect
+    }
+    if (!rects.length && segment && segment.element && typeof segment.element.getBoundingClientRect === 'function') {
+      const fromElement = usableRect(segment.element.getBoundingClientRect());
+      if (fromElement) rects.push(fromElement);
+    }
+    if (!rects.length && range && typeof range.getBoundingClientRect === 'function') {
+      try {
+        const bounding = usableRect(range.getBoundingClientRect());
+        if (bounding) rects.push(bounding);
+      } catch {
+        // ignore
+      }
+    }
+    return rects;
+  }
+
+  function paintHighlightOverlay(rects, doc) {
+    const host = doc.documentElement || doc.body;
+    if (!host) return;
+    if (!highlightOverlay || !highlightOverlay.parentNode) {
+      highlightOverlay = doc.createElement('div');
+      highlightOverlay.id = HIGHLIGHT_OVERLAY_ID;
+      highlightOverlay.style.cssText =
+        'position: fixed !important; left: 0 !important; top: 0 !important; width: 0 !important; height: 0 !important; pointer-events: none !important; z-index: 2147483646 !important;';
+      host.appendChild(highlightOverlay);
+    }
+    while (highlightOverlay.firstChild) highlightOverlay.removeChild(highlightOverlay.firstChild);
+    for (const rect of rects) {
+      const bar = doc.createElement('div');
+      bar.style.cssText = `position: fixed !important; left: ${Math.round(rect.left)}px !important; top: ${Math.round(rect.top)}px !important; width: ${Math.round(rect.width)}px !important; height: ${Math.round(rect.height)}px !important; background: rgba(26, 115, 232, 0.28) !important; border-radius: 2px !important; pointer-events: none !important; z-index: 2147483646 !important;`;
+      highlightOverlay.appendChild(bar);
+    }
+  }
+
+  function showHighlightOverlay(segment, range, doc) {
+    if (!doc) return 'none';
+    const rects = segmentClientRects(segment, range);
+    if (!rects.length) return 'none';
+    paintHighlightOverlay(rects, doc);
+    highlightOverlaySegment = segment;
+    highlightOverlayRange = range;
+    return 'overlay';
+  }
+
+  function positionHighlightOverlay(options = {}) {
+    if (!highlightOverlaySegment) return 'none';
+    const doc = options.doc || document;
+    return showHighlightOverlay(highlightOverlaySegment, highlightOverlayRange, doc);
+  }
+
+  function highlightSegment(segment, options = {}) {
+    const doc = options.doc || document;
+    const env = options.env || globalThis;
+    clearHighlight({ doc, env });
+    if (!segment) return 'none';
+    const range = createSegmentRange(doc, segment);
+    if (supportsCssHighlights(env) && range) {
+      try {
+        injectHighlightStyle(doc);
+        const highlight = new env.Highlight(range);
+        env.CSS.highlights.set(HIGHLIGHT_NAME, highlight);
+        return 'css';
+      } catch {
+        // fall back to the positioned overlay below
+      }
+    }
+    return showHighlightOverlay(segment, range, doc);
+  }
+
+  function scrollSegmentIntoView(segment, options = {}) {
+    const doc = options.doc || document;
+    const win = options.win || globalThis;
+    try {
+      if (!segment) return false;
+      const elementRect = usableRect(
+        segment.element && typeof segment.element.getBoundingClientRect === 'function'
+          ? segment.element.getBoundingClientRect()
+          : null,
+      );
+      const range = createSegmentRange(doc, segment);
+      const rect = elementRect || segmentClientRects(segment, range)[0] || null;
+      if (!rect) return false;
+      const viewport = { top: 0, bottom: Number(win && win.innerHeight) || 0 };
+      if (!shouldScrollIntoView(rect, viewport)) return false;
+      const target = segment.element && typeof segment.element.scrollIntoView === 'function' ? segment.element : null;
+      if (target) {
+        target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
+        return true;
+      }
+      if (typeof win.scrollTo === 'function') {
+        const scrollY = Number(win.scrollY) || 0;
+        const targetTop = scrollY + rect.top - Math.max(0, (viewport.bottom - rect.height) / 2);
+        win.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+  // [article-helpers:end]
+
   // On an extension reload Chrome does not re-run content scripts in existing
   // tabs, but a repeated manual injection can happen. Removing the previous
   // instance first keeps exactly one button and one set of listeners per frame.
@@ -369,7 +930,176 @@
       });
   }
 
+  // ---------------------------------------------------------------------------
+  // Page reading (extract main content -> speak segment by segment)
+  // ---------------------------------------------------------------------------
+  // Each extracted block (paragraph/heading/list item) is spoken with the same
+  // `tts/speak` pipeline, one request at a time, so the active paragraph is
+  // known exactly for highlighting, auto-scroll and saved position. Pause,
+  // resume and stop stay the shared playback controls.
+  let pageSession = null;
+  let pageSessionSeq = 0;
+
+  function readingPositionStoreFrom(value) {
+    const store = value && typeof value === 'object' ? value[READING_POSITIONS_KEY] : null;
+    return store && typeof store === 'object' && !Array.isArray(store) ? store : {};
+  }
+
+  function readReadingPositions() {
+    try {
+      return chrome.storage.local
+        .get(READING_POSITIONS_KEY)
+        .then((value) => readingPositionStoreFrom(value))
+        .catch(() => ({}));
+    } catch {
+      return Promise.resolve({});
+    }
+  }
+
+  async function persistPagePosition(session, segment) {
+    if (!session || !session.url || !segment) return;
+    if (normalizePageUrl(location.href) !== session.url) return;
+    try {
+      const store = await readReadingPositions();
+      const next = {
+        ...store,
+        [session.url]: {
+          index: session.index,
+          offset: segment.offset,
+          anchor: segment.anchor,
+          updatedAt: Date.now(),
+        },
+      };
+      await chrome.storage.local.set({
+        [READING_POSITIONS_KEY]: prunePositionStore(next, MAX_SAVED_POSITIONS),
+      });
+    } catch {
+      // Saving the position is best effort.
+    }
+  }
+
+  async function clearSavedPagePosition(url) {
+    if (!url) return;
+    try {
+      const store = await readReadingPositions();
+      if (!(url in store)) return;
+      const next = { ...store };
+      delete next[url];
+      await chrome.storage.local.set({
+        [READING_POSITIONS_KEY]: prunePositionStore(next, MAX_SAVED_POSITIONS),
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  function readSavedPagePosition(url) {
+    if (!url) return Promise.resolve(null);
+    return readReadingPositions().then((store) => {
+      const entry = store[url];
+      return entry && typeof entry === 'object' ? entry : null;
+    });
+  }
+
+  function endPageSession() {
+    pageSession = null;
+    pageSessionSeq += 1;
+    try {
+      clearHighlight();
+    } catch {
+      // ignore
+    }
+  }
+
+  function speakPageSegment() {
+    const session = pageSession;
+    if (!session || !speaking) return;
+    const segment = session.segments[session.index];
+    if (!segment) {
+      finishSpeaking();
+      return;
+    }
+    highlightSegment(segment);
+    scrollSegmentIntoView(segment);
+    persistPagePosition(session, segment);
+    applyPlaybackState('playing');
+    armWatchdog();
+
+    chrome.runtime
+      .sendMessage({ target: 'background', type: 'tts/speak', text: segment.text })
+      .then((response) => {
+        if (!response || !speaking || pageSession !== session) return;
+        if (response.ok === false) {
+          finishSpeaking();
+          showToast(response.error || 'Không đọc được văn bản này.', 5000);
+        }
+      })
+      .catch((error) => {
+        if (!speaking || pageSession !== session) return;
+        finishSpeaking();
+        showToast(`Không kết nối được extension: ${error?.message || error}`, 5000);
+      });
+  }
+
+  function advancePageSession() {
+    const session = pageSession;
+    if (!session || !speaking) return;
+    if (session.index + 1 >= session.segments.length) {
+      const url = session.url;
+      finishSpeaking();
+      clearSavedPagePosition(url);
+      return;
+    }
+    session.index += 1;
+    speakPageSegment();
+  }
+
+  function startPageReading(mode = 'start') {
+    endPageSession();
+    const seq = pageSessionSeq;
+    let extracted;
+    try {
+      extracted = extractMainContent(document);
+    } catch (error) {
+      showToast(`Không đọc được nội dung trang: ${error?.message || error}`, 5000);
+      return;
+    }
+    if (!extracted || !extracted.segments || !extracted.segments.length) {
+      showToast('Không tìm thấy nội dung chính để đọc - hãy bôi đen đoạn văn bản rồi bấm Đọc.', 5000);
+      return;
+    }
+    const url = normalizePageUrl(location.href);
+    const begin = (startIndex) => {
+      if (seq !== pageSessionSeq) return;
+      pageSession = {
+        segments: extracted.segments,
+        index: startIndex,
+        url,
+      };
+      speaking = true;
+      playbackState = 'playing';
+      showControls();
+      startRepinLoop();
+      if (extracted.truncated) {
+        showToast(
+          `Nội dung trang dài hơn ${ARTICLE_LIMITS.maxChars.toLocaleString('vi-VN')} ký tự - chỉ đọc phần đầu.`,
+          5000,
+        );
+      }
+      speakPageSegment();
+    };
+    if (mode === 'resume' && url) {
+      readSavedPagePosition(url)
+        .then((saved) => begin(resolveResumeIndex(saved, extracted.segments.map((segment) => segment.anchor))))
+        .catch(() => begin(0));
+      return;
+    }
+    begin(0);
+  }
+
   function startReading(text) {
+    // Selection/clipboard reads never keep the page highlight or page session.
+    endPageSession();
     // selectedText() already cut the text; tell the user now that a read starts.
     if (lastSelectionTruncated) {
       showToast(`Đoạn chọn dài hơn ${MAX_TEXT_LENGTH.toLocaleString('vi-VN')} ký tự - chỉ đọc phần đầu.`, 5000);
@@ -401,6 +1131,7 @@
     clearWatchdog();
     hideControls();
     stopRepinLoop();
+    endPageSession();
     chrome.runtime.sendMessage({ target: 'background', type: 'tts/stop' }).catch(() => {});
   }
 
@@ -411,6 +1142,7 @@
     hideControls();
     stopRepinLoop();
     dismissToast();
+    endPageSession();
   }
 
   // ---------------------------------------------------------------------------
@@ -453,7 +1185,11 @@
     if (speaking) stopReading();
   }
 
-  const onScroll = () => dismissReadButton();
+  const onScroll = () => {
+    dismissReadButton();
+    positionHighlightOverlay();
+  };
+  const onResize = () => positionHighlightOverlay();
   const onSelectionChange = () => scheduleSelectionReport();
 
   listen(document, 'mouseup', onMouseUp, true);
@@ -462,6 +1198,7 @@
   listen(document, 'keydown', onKeyDown, true);
   listen(document, 'selectionchange', onSelectionChange);
   listen(window, 'scroll', onScroll, { passive: true });
+  listen(window, 'resize', onResize, { passive: true });
 
   // Commands from the background (context menu / global shortcuts). Read
   // actions call startReading(), the same MSG.SPEAK pipeline as the floating
@@ -492,6 +1229,12 @@
     }
     if (action === 'stop') {
       stopReading();
+      return;
+    }
+    if (action === 'read-page') {
+      // Only the top frame extracts and reads the page; iframes stay quiet.
+      if (typeof window !== 'undefined' && window.top && window.top !== window) return;
+      startPageReading(message.mode === 'resume' ? 'resume' : 'start');
     }
   }
 
@@ -532,6 +1275,12 @@
 
     switch (message.type) {
       case 'ended':
+        if (pageSession && speaking) {
+          advancePageSession();
+          break;
+        }
+        finishSpeaking();
+        break;
       case 'stopped':
         finishSpeaking();
         break;
@@ -592,6 +1341,7 @@
     dismissToast();
     dismissReadButton();
     hideControls();
+    endPageSession();
     speaking = false;
     playbackState = 'idle';
     if (globalThis.__readAloudLite?.teardown === teardown) globalThis.__readAloudLite = null;

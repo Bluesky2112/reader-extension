@@ -12,6 +12,12 @@ import {
   formatSpeechDictionary,
   normalizeSpeechDictionary,
 } from './lib/speech-rules.js';
+import {
+  READING_POSITIONS_STORAGE_KEY,
+  clearSavedPosition,
+  getSavedPosition,
+  normalizePageUrl,
+} from './lib/article.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -47,12 +53,20 @@ const addDictionaryRuleButton = $('addDictionaryRule');
 const saveDictionaryButton = $('saveDictionary');
 const clearDictionaryButton = $('clearDictionary');
 const resetDictionaryButton = $('resetDictionary');
+const readPageButton = $('readPageButton');
+const resumePageButton = $('resumePageButton');
+const restartPageButton = $('restartPageButton');
+const clearPagePositionButton = $('clearPagePositionButton');
+const pageReadHint = $('pageReadHint');
 
 let settings = { ...DEFAULTS };
 let voiceCatalogue = { voices: [], defaultVoice: DEFAULT_VOICE_ID };
 let hostState = { available: true, state: 'connecting', modelLoaded: false, lastError: '' };
 let playback = { state: 'idle', engine: null };
 let dictionaryDirty = false;
+let pageTab = null;
+let pageTabUrl = '';
+let positionStore = {};
 
 const send = (payload) => chrome.runtime.sendMessage({ target: TARGET.BACKGROUND, ...payload });
 
@@ -288,6 +302,91 @@ function warmUp() {
 }
 
 // ---------------------------------------------------------------------------
+// Page reading ("Đọc trang này" + saved position per URL)
+// ---------------------------------------------------------------------------
+
+function activePageUrl() {
+  return normalizePageUrl(pageTabUrl);
+}
+
+function renderPageReadState(notice = '') {
+  if (!readPageButton || !pageReadHint) return;
+  const url = activePageUrl();
+  const saved = url ? getSavedPosition(positionStore, url) : null;
+  const readable = Boolean(url) && Boolean(pageTab) && typeof pageTab.id === 'number';
+  readPageButton.disabled = !readable;
+  resumePageButton.hidden = !saved;
+  restartPageButton.hidden = !saved;
+  clearPagePositionButton.hidden = !saved;
+  if (notice) {
+    pageReadHint.textContent = notice;
+    return;
+  }
+  if (!readable) {
+    pageReadHint.textContent =
+      'Chỉ đọc toàn trang trên trang web http/https - không áp dụng cho trang nội bộ của trình duyệt.';
+    return;
+  }
+  if (saved) {
+    pageReadHint.textContent = `Đã lưu vị trí đọc ở đoạn ${saved.index + 1}. Tiếp tục đọc từ đoạn đã dừng hoặc đọc lại từ đầu.`;
+    return;
+  }
+  pageReadHint.textContent =
+    'Trích nội dung chính (bỏ menu/chân trang/quảng cáo), highlight đoạn đang đọc, tự cuộn theo và nhớ vị trí đọc theo URL.';
+}
+
+async function initPageRead() {
+  try {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    pageTab = Array.isArray(tabs) ? tabs[0] || null : null;
+    pageTabUrl = pageTab?.url || '';
+  } catch {
+    pageTab = null;
+    pageTabUrl = '';
+  }
+  try {
+    const stored = await chrome.storage.local.get(READING_POSITIONS_STORAGE_KEY);
+    positionStore = stored?.[READING_POSITIONS_STORAGE_KEY] || {};
+  } catch {
+    positionStore = {};
+  }
+  renderPageReadState();
+}
+
+async function sendReadPageCommand(mode) {
+  if (!pageTab || typeof pageTab.id !== 'number') {
+    renderPageReadState();
+    return;
+  }
+  try {
+    await chrome.tabs.sendMessage(
+      pageTab.id,
+      { target: TARGET.UI, type: 'command', action: 'read-page', mode },
+      { frameId: 0 },
+    );
+    renderPageReadState(mode === 'resume' ? 'Đang tiếp tục đọc từ đoạn đã dừng…' : 'Đang đọc trang này…');
+  } catch {
+    renderPageReadState(
+      'Không đọc được trang này: trình duyệt chặn extension trên trang nội bộ hoặc trang chưa tải xong.',
+    );
+  }
+}
+
+async function clearPagePosition() {
+  const url = activePageUrl();
+  if (!url) return;
+  try {
+    const stored = await chrome.storage.local.get(READING_POSITIONS_STORAGE_KEY);
+    const store = stored?.[READING_POSITIONS_STORAGE_KEY] || {};
+    positionStore = clearSavedPosition(store, url);
+    await chrome.storage.local.set({ [READING_POSITIONS_STORAGE_KEY]: positionStore });
+    renderPageReadState('Đã xóa vị trí đọc đã lưu của trang này.');
+  } catch {
+    renderPageReadState('Không xóa được vị trí đọc đã lưu.');
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Wiring
 // ---------------------------------------------------------------------------
 
@@ -317,8 +416,25 @@ function warmUp() {
   renderPlayback();
 
   await Promise.all([refreshVoices(), refreshStatus()]);
+  await initPageRead();
   warmUp();
 })();
+
+readPageButton.addEventListener('click', () => {
+  sendReadPageCommand('start');
+});
+
+resumePageButton.addEventListener('click', () => {
+  sendReadPageCommand('resume');
+});
+
+restartPageButton.addEventListener('click', () => {
+  sendReadPageCommand('start');
+});
+
+clearPagePositionButton.addEventListener('click', () => {
+  clearPagePosition();
+});
 
 enableToggle.addEventListener('change', () => {
   chrome.storage.sync.set({ isEnabled: enableToggle.checked });
@@ -442,6 +558,13 @@ try {
 // Keep the popup controls (especially the rate slider) in sync when settings
 // are changed from another popup window or while a read is active.
 chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local') {
+    if (changes[READING_POSITIONS_STORAGE_KEY]) {
+      positionStore = changes[READING_POSITIONS_STORAGE_KEY].newValue || {};
+      renderPageReadState();
+    }
+    return;
+  }
   if (area !== 'sync') return;
   if (changes.isEnabled) enableToggle.checked = changes.isEnabled.newValue !== false;
   if (changes.engine) {
