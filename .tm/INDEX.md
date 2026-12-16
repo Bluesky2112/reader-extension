@@ -1,0 +1,217 @@
+# Task index
+
+<!-- code · stage · role · title -->
+- P1-1 · done · coder · Job state read model — service, route, view helper
+- P1-2 · done · coder · Worktree dispatch for driveTask
+- P1-3 · done · coder · Conductor loop + tm conductor CLI
+- P1-4 · done · coder · Multi-pass handoff + shared progress fingerprint
+- P1-5 · done · tester · P1 tests — job state, worktree dispatch, conductor, multi-pass
+- P1-6 · done · planner · Ops docs + board integration notes
+- P2-1 · done · coder · Plan approval schema + migration 0002
+- P2-2 · done · coder · Plan approval service, answer path, watcher filter, config switch
+- P2-3 · done · coder · Conductor approval gate + waiting-approval tick/stop
+- P2-4 · done · coder · Plan approval surfaces — CLI, API, plan page
+- P2-5 · done · tester · P2 tests — approval service, answer path, conductor gate, surfaces
+- P2-6 · done · planner · P2 docs — ops, progress, wave plan
+- P3-1 · done · coder · Concurrency budget + fair pick across projects
+- P3-2 · done · coder · merge-conflict blocked kind + question unblock
+- P3-3 · done · coder · Serialized merge queue service
+- P3-4 · done · coder · CLI surface for conductor concurrency and merge queue
+- P3-5 · done · tester · P3 tests (concurrency, fair pick, merge queue)
+- P3-6 · done · planner · Ops docs + wave plan for P3
+- P4-1 · done · coder · Run usage accounting — storage, migration, capture, roll-up, API/CLI exposure
+- P4-2 · done · coder · /conductor board view + GET /api/conductor + conductor status service
+- P4-3 · done · coder · Consume jobStateBadge on kanban cards and task detail
+- P4-4 · done · coder · autoDrive as the conductor switch for tm serve --drive
+- P4-5 · done · tester · P4 tests — usage/migration, conductor view+API, job-state badge, autoDrive
+- P4-6 · done · planner · P4 ops docs + wave notes
+- REUP-1 · done · coder · tạo docker image để deploy bất kỳ máy nào cho project này
+- TEXT2SPEAK-1 · done · coder · improve giọng đọc
+- TEXT2SPEAK-10 · done · coder · [TEXT2SPEAK-9] vẫn lỗi ngắt quảng chưa fix dc:
+- TEXT2SPEAK-11 · done · coder · Playback: Pause/Resume + đổi tốc độ/giọng khi đang đọc + nút nổi gọn
+- TEXT2SPEAK-12 · build · coder · Context menu + phím tắt toàn cục + đọc từ clipboard
+- TEXT2SPEAK-13 · intake · coder · Từ điển phát âm + chuẩn hóa ngày/giờ/số/ký hiệu tiếng Việt trước khi đọc
+- TEXT2SPEAK-14 · intake · coder · Cấu hình pause dấu câu + chế độ đọc mượt (gộp mệnh đề ngắn)
+- TEXT2SPEAK-15 · intake · coder · Đọc cả trang/bài viết + highlight câu đang đọc + auto-scroll + nhớ vị trí theo URL
+- TEXT2SPEAK-16 · intake · coder · Làm sạch văn bản trước khi đọc (markdown/emoji/URL/viết tắt VN)
+- TEXT2SPEAK-17 · intake · coder · Host version handshake + cảnh báo host cũ + script update-host.ps1 một lệnh
+- TEXT2SPEAK-18 · intake · coder · Cache audio trên đĩa + pre-synthesize câu kế tiếp + nút xóa cache
+- TEXT2SPEAK-19 · intake · coder · Xuất audio WAV cho đoạn đang chọn / trang (tải file)
+- TEXT2SPEAK-2 · done · tester · Tests: retire Piper suite, native host contract, permissions
+- TEXT2SPEAK-20 · intake · coder · Options page đầy đủ + import/export cấu hình + quick test textarea trong popup
+- TEXT2SPEAK-21 · intake · coder · Accessibility: đọc từ câu được click / từ con trỏ + cỡ chữ & theme popup
+- TEXT2SPEAK-3 · done · coder · Host: load guard must cover only the model load, not the whole job
+- TEXT2SPEAK-4 · done · tester · Tests: host load-guard scope (TEXT2SPEAK-3)
+- TEXT2SPEAK-5 · done · coder · hướng dẫn start + setup
+- TEXT2SPEAK-6 · done · coder · Portable native-host install (no hardcoded dev paths)
+- TEXT2SPEAK-7 · done · tester · Tests: portable installer (no committed launcher)
+- TEXT2SPEAK-8 · done · coder · [TEXT2SPEAK-5] hãy update lại document để 1 người mới hoàn toàn, có thể cài đặt ở 1 máy chưa hề có gì cả, tải ở đâu, co…
+- TEXT2SPEAK-9 · done · coder · cải thiện đọc text
+- TM-1 · done · coder · Scaffold project (package.json, TS7, tailwind, hono)
+- TM-10 · done · coder · Time tracking (stage_events, time_entries, timer)
+- TM-100 · done · coder · [TM-85] mình tạo task qua chat telegram, nhưng vẫn k thấy hiện tượng gì
+- TM-101 · done · coder · [TM-89] có vẻ hiểu lầm, nút này mục đích là khi bấm, thì lúc nào hoàn thành tất cả các task thì sẽ tắt máy tính. ko phả…
+- TM-102 · done · coder · tạo task cbo project TM phần paggging số lượng item trên mỗi page nhiều quá dẫn đến vẫn scroll chuột nhiều mới hết phần…
+- TM-103 · done · coder · P0 S1: collect answered questions + render "Answered questions" prompt section
+- TM-104 · done · tester · P0 S1 tests: answered-questions prompt + cutoff (incl. G5 regression)
+- TM-105 · done · coder · P0 S2: submitAnswer + mark-as-requirement-change (web, API, CLI)
+- TM-106 · done · tester · P0 S2 tests: submitAnswer + marking parity (web/API/CLI)
+- TM-107 · done · coder · P0 S3: apply a confirmed requirement change (Yes -> revise once, No -> feedback)
+- TM-108 · done · tester · P0 S3 tests: confirmed change apply/decline/idempotency
+- TM-109 · done · coder · P0 S4: Telegram parity for answers + requirement-change marking
+- TM-11 · done · coder · Test gate (test_runs + tm test)
+- TM-110 · done · tester · P0 S4 tests: Telegram answer/marking callbacks
+- TM-111 · done · tester · P0 S5 tests: pause + answers integration
+- TM-112 · done · planner · P0 S6 docs: ops runbook for answers, marking, confirm apply
+- TM-113 · done · planner · P1: answer cutoff must ignore runs that never spawned a prompt (manual tm run park)
+- TM-114 · done · planner · P1: autoSpec turns feedback provenance lines into acceptance criteria
+- TM-115 · done · coder · P2: dedupe the self-heal Q/A log on a repeated identical answer
+- TM-116 · done · tester · P2 tests: self-heal answer log dedupe
+- TM-117 · done · coder · P2: autoSpec must not turn feedback provenance into acceptance
+- TM-118 · done · tester · P2 tests: autoSpec feedback acceptance (provenance filtering)
+- TM-119 · done · coder · P2: tm test runs in project.repoPath instead of the task worktree
+- TM-12 · done · coder · Claim/lease + heartbeat
+- TM-120 · done · coder · P2 S7: spawned_at cutoff (only prompted runs advance the answer boundary)
+- TM-121 · done · tester · P2 S7 tests: spawned-at cutoff, migration backfill and watcher parity
+- TM-122 · done · tester · P2 tests: tm test runs in the task worktree
+- TM-123 · done · planner · P1: notification stability — the CLI must load .env and notify failures must be visible
+- TM-124 · done · coder · P1: CLI loads .env and notification skips are visible
+- TM-125 · done · tester · P1 tests: notify stability and the requirement-change flag
+- TM-126 · done · planner · P2 S7 docs: ops note for runs.spawned_at and the manual repair
+- TM-127 · done · tester · TM-102 tests: task list paging 10 per page
+- TM-128 · done · coder · chỉnh lại hiển thị ngày giờ theo múi giờ local
+- TM-129 · done · coder · chỉnh lại paging có thể chọn theo số trang thay vì next/previous
+- TM-13 · done · coder · Plan service + spec/tracker refs
+- TM-130 · done · tester · test: questions.route.test.ts thiếu TM_NO_NOTIFY gây spam Telegram thật
+- TM-131 · done · coder · Board · TM chiều cao dài quá
+- TM-132 · done · coder · conductor: dạy agent tick acceptance (tm accept) trước khi deliver
+- TM-133 · done · coder · conductor: dặn agent ghi test gate bằng `tm test <CODE> -- npm test`
+- TM-134 · done · coder · runs: rõ ràng hơn — hiện stage task cạnh mỗi run, ẩn/toggle abandoned cũ
+- TM-135 · done · coder · conductor: commit worktree task-branch trước khi deliver + chặn deliver khi worktree còn dirty
+- TM-136 · done · coder · CLI: thêm `tm retry <CODE>` / `tm unblock <CODE>` gỡ task blocked (failed/needs-info) an toàn
+- TM-137 · done · tester · test: pin conductor tests doc lap voi tm.config.json maxConcurrentRuns (repo = 6)
+- TM-138 · done · coder · conductor: task blocked/failed phải tự tóm tắt nguyên nhân + tiến độ + cách gỡ
+- TM-139 · done · coder · conductor/runTask: deliver giả (no-op merge hook ghi log 'merged' + tự done) — sửa triệt để
+- TM-14 · done · coder · DAG engine (ready, cycle, batch)
+- TM-140 · done · coder · conductor/reviewer: reviewer PASS thì tự merge luôn (merge thật, serialize, conflict → block+question)
+- TM-141 · done · coder · tăng chiều ngang màn hình
+- TM-142 · done · coder · conductor: auto-push opt-in sau merge (an toàn, không force, TM_NO_PUSH kill switch)
+- TM-143 · done · coder · State summary count ko đúng
+- TM-144 · done · coder · realtime load giá trị
+- TM-145 · done · coder · UI: run deliver-handoff abandoned không hiển thị gây hiểu nhầm 'abandoned/chưa merge'
+- TM-146 · done · coder · tự merge và push code nếu project có config git
+- TM-147 · build · coder · Conductor tự chạy lại sau khi hết budget 75' (serve --drive không đứng queue)
+- TM-148 · intake · coder · Auto-start board/conductor khi đăng nhập Windows (script cài/gỡ startup, không cần admin)
+- TM-149 · intake · coder · Tự cập nhật native host sau auto-merge task đụng host/** (hook host/update-host.ps1) + log/cảnh báo
+- TM-15 · done · coder · Checkpoint + resume service
+- TM-150 · intake · coder · Conductor: chỉnh maxConcurrentRuns trực tiếp trên UI — áp dụng ngay, tăng ngay / giảm dần không cắt ngang
+- TM-151 · intake · coder · Nút Restart app trên UI — restart ngay khi rảnh, có agent chạy thì chờ drain an toàn + cảnh báo/huỷ
+- TM-152 · intake · coder · Trang Config tổng hợp: tất cả tm.config.json trên 1 page, hover mô tả từng config, lưu bền + áp dụng ngay/cần restart rõ ràng
+- TM-153 · intake · coder · Auto-update GitHub tracker issue sau auto-push (comment/body theo cấu hình project)
+- TM-154 · intake · coder · Conflict-aware scheduling: không chạy song song task có touch chồng nhau
+- TM-155 · intake · coder · Auto resolve merge-conflict: coder pass resolve → reviewer re-review → retry merge (ambiguous mới hỏi người)
+- TM-156 · intake · coder · Trang /health + /api/health: chẩn đoán tổng hợp server/conductor/DB/queue/lock
+- TM-157 · intake · coder · Watchdog + cảnh báo: banner toàn cục + Telegram khi conductor chết/stall/queue đứng
+- TM-158 · intake · coder · Nút thao tác task trên board: Retry/Unblock, Revise requirement, Drop, Stop, acceptance toggle
+- TM-159 · intake · coder · Diff viewer trên board: xem git diff task branch vs integration + thay đổi chưa commit
+- TM-16 · done · coder · Onboard service (clone, detect, project.md)
+- TM-160 · intake · coder · Cleanup worktree cũ an toàn: CLI + trang /worktrees (dry-run, chỉ xoá done/merged/clean)
+- TM-161 · intake · coder · Per-project settings override (test command, integrationBranch, repoRemote, autoPush/autoMerge, requireTests...) + UI
+- TM-162 · intake · coder · Fair scheduling + quota lane theo project (một project không chiếm hết slot)
+- TM-163 · intake · coder · Backup tự động định kỳ + kiểm tra integrity + retention + UI/alert
+- TM-164 · intake · coder · Ngân sách token/cost + cảnh báo + dashboard theo project/ngày
+- TM-165 · intake · coder · GitHub Actions CI + Dependabot (tsc + full test trên push/PR)
+- TM-166 · intake · coder · Mở rộng Telegram bot: /status /pause /resume /retry /unblock /restart /approve + nút xác nhận
+- TM-167 · intake · coder · Pause theo project/role (không chỉ pause-all) + UI/CLI + banner
+- TM-168 · intake · coder · Soft priority queue: aging/weight để task P thấp không bị chết đói
+- TM-17 · done · coder · Import .scratch tickets → tasks + deps (idempotent by ticket_ref)
+- TM-18 · done · coder · Run state machine: `tm run` tới done
+- TM-19 · done · coder · Revise requirement + auto-spec/needs-info
+- TM-2 · done · coder · Drizzle schema + init migration + demo seed
+- TM-20 · done · coder · FTS5 + search endpoint
+- TM-21 · done · coder · Agent Mirror export (workspace + INDEX)
+- TM-22 · done · coder · ctx builder + resume brief (incl. answers, blocked_kind, budget)
+- TM-23 · done · coder · Dispatch payload (worktree + brief + state)
+- TM-24 · done · coder · CLI dispatcher + all commands
+- TM-25 · done · planner · AGENTS.md + opencode.json (permissions) + 5 agent defs + commands
+- TM-26 · done · coder · Drive loop + lock + heartbeat + opencode run spawn
+- TM-27 · done · coder · No-progress guard + budget + stop conditions
+- TM-28 · done · coder · Layout + Overview
+- TM-29 · done · coder · Project + Task detail + SSE
+- TM-3 · done · planner · Install mattpocock skills + setup doc layout
+- TM-30 · done · coder · Kanban + drag stage + claim badges
+- TM-31 · done · coder · Plan/Board (DAG, batch, dispatch)
+- TM-32 · done · coder · Runs + Resume banner + Stats
+- TM-33 · done · coder · Write forms + timer + onboarding wizard + Run/Drive buttons
+- TM-34 · done · coder · Auth + Turso/Vercel
+- TM-35 · done · tester · node:test + tm check (conflict/cycle) + backup
+- TM-36 · done · tester · E2E: onboard → spec → tickets → parallel implement
+- TM-37 · done · tester · E2E: kill mid-task → tm resume → finish
+- TM-38 · done · tester · E2E: task mới chỉ có requirement → tm run → done
+- TM-39 · done · tester · E2E: driver chết → tm drive resume, không nhân đôi
+- TM-4 · done · coder · core/db.ts (libSQL local/remote, WAL, busy_timeout, retry)
+- TM-40 · done · coder · Worktree helper + cleanup
+- TM-41 · done · coder · Questions service (ask/answer/dedupe/expiry)
+- TM-42 · done · coder · Notify adapter (Telegram/ntfy) + deep link
+- TM-43 · done · coder · Mobile question inbox (SSR + PWA)
+- TM-44 · done · tester · E2E: ask → answer on phone → resume → done
+- TM-45 · done · coder · Auto-resume watcher (poll answered → spawn run)
+- TM-46 · done · coder · Telegram webhook + inline keyboard answer
+- TM-47 · done · coder · Spec service: grill session + publish (.scratch, GLOSSARY, ADR)
+- TM-48 · done · coder · Review + merge service (`tm review`, `tm merge`, PR body)
+- TM-49 · done · coder · Docs index: GLOSSARY + ADRs từ repo client
+- TM-5 · done · coder · Client + project service + routes
+- TM-50 · done · tester · E2E: time tracking + stats correctness
+- TM-51 · done · coder · Ops: run-at-login watcher + `tm doctor` + prerequisites
+- TM-52 · done · coder · Live agent log stream (SSE) on task detail page
+- TM-53 · done · tester · Tests for live agent log stream (file sink + SSE + render)
+- TM-54 · done · coder · User prompt/feedback box on task detail feeds the next agent run
+- TM-55 · done · coder · Harden shared redact(): key=value credentials + linear URL pattern
+- TM-56 · done · tester · Tests for TM-54 user feedback (prompt + form + route)
+- TM-57 · done · tester · Tests for TM-55 shared redact hardening
+- TM-58 · done · coder · tm run/drive skips implementation after revise (stale build logs)
+- TM-59 · done · coder · redact(): cover secret_key/private_key/credential key family
+- TM-6 · done · coder · Task CRUD service + routes
+- TM-60 · done · coder · runlogs preMask: quoted/JSON credentials + quoted scheme values
+- TM-61 · done · tester · Tests for TM-58 revision-aware build gate
+- TM-62 · done · tester · Tests for TM-59 secret_key family
+- TM-63 · done · tester · Tests for TM-60 runlogs quoted preMask
+- TM-64 · done · coder · runlogs preMask: share the redact() key list and cover secret_key family
+- TM-65 · done · tester · Tests for TM-64 shared keys and partial-mask tail
+- TM-66 · done · coder · Revision-aware review/deliver guards (manual tm stage still stale-blind)
+- TM-67 · done · tester · Tests for TM-66 revision-aware review/deliver guards
+- TM-68 · done · coder · Tests leak Telegram notifications (cli.wave5 reloads .env)
+- TM-69 · done · tester · Tests for TM-68 notification kill switch
+- TM-7 · done · coder · Acceptance + log + decision service
+- TM-70 · done · coder · Agent log panel: fixed height + auto-scroll to newest
+- TM-71 · done · tester · Tests for TM-70 log panel height/wrap/modes
+- TM-72 · done · coder · thêm tính năng xóa project
+- TM-73 · done · tester · Tests for TM-72 delete project
+- TM-74 · done · coder · Bound the Log card and project log table to a scrollable frame
+- TM-75 · done · tester · Tests for TM-74 capped Log table
+- TM-76 · done · coder · paging tasks
+- TM-77 · done · tester · Tests for TM-76 task ordering
+- TM-78 · done · coder · Reopen a done task from feedback (revise must leave done)
+- TM-79 · done · tester · Tests for TM-78 reopen done task
+- TM-8 · done · coder · Stage state machine + guard
+- TM-80 · done · coder · Accept SSH git clone URLs when creating a project
+- TM-81 · done · coder · style lại project
+- TM-82 · done · tester · Tests for TM-80 SSH git URLs
+- TM-83 · done · coder · Needs-info must clear itself when the requirement becomes workable
+- TM-84 · done · tester · Regression tests for needs-info auto-clear (TM-83)
+- TM-85 · done · coder · có thể tạo task bằng cách chat qua telegram
+- TM-86 · done · tester · Tests for TM-85 Telegram task creation
+- TM-87 · done · coder · Feedback on a done task must create a bug task (and confirm visibly)
+- TM-88 · done · tester · Tests for TM-81 dark responsive theme
+- TM-89 · done · coder · tạo thêm nút tắt máy tính
+- TM-9 · done · coder · Zod validation layer
+- TM-90 · done · tester · Tests for TM-87 feedback trigger
+- TM-91 · done · coder · tm serve must poll Telegram (answers to questions are never fetched)
+- TM-92 · done · coder · Real task paging on the project page (TM-76 order, stage filter)
+- TM-93 · done · coder · Quick task search from the header (contains keyword)
+- TM-94 · done · tester · Tests for TM-91 serve Telegram poller
+- TM-95 · done · coder · Pause all: stop every running task and resume from the same context
+- TM-96 · done · tester · Tests for TM-93 quick search
+- TM-97 · done · tester · Tests for TM-92 paging and infinite load
+- TM-98 · done · tester · Tests for TM-95 pause all
+- TM-99 · done · tester · Tests for TM-89 power guard hardening
