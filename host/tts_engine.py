@@ -15,12 +15,20 @@ Design rules enforced here:
   resolves artifacts from that local cache. ``HF_HUB_OFFLINE=1`` is set as a
   belt-and-braces guard (the launcher sets it too).
 * **Punctuation is preserved** in the text handed to the model, and each
-  sentence is padded with real silence (comma/semicolon/dash 150 ms, ``.!?…``
-  420 ms, newline 600 ms) so the pause is audible across frame boundaries.
-  Chunking only happens at real punctuation/newlines, never at a character
-  count: a long unpunctuated sentence is synthesised in one model call so its
-  prosody stays continuous (splitting it at 90 chars made the voice stop and
-  restart mid-sentence even though the text had no ``.`` or ``,``).
+  sentence is padded with real silence (``,;:—–`` 150 ms, ``.!?…`` 420 ms,
+  newline 600 ms) so the pause is audible across frame boundaries. Splitting a
+  clause at ``,;:—–`` into its own model call is intentional: those are real
+  punctuation pauses (the composition then adds no other pause). Chunking only
+  happens at real punctuation/newlines, never at a character count: a long
+  unpunctuated sentence is synthesised in one model call so its prosody stays
+  continuous (splitting it at 90 chars made the voice stop and restart
+  mid-sentence even though the text had no ``.`` or ``,``).
+* **VieNeu's own chunker is disabled in practice** via :func:`infer_max_chars`:
+  the library normalises numbers/dates/abbreviations and can expand a short
+  segment several times; a tight ``max_chars`` made it split the normalised
+  sentence again and insert ``.`` plus ~0.5 s silence where the original text
+  had no punctuation. The host already split at real punctuation/newlines, so
+  the internal budget is a wide safety net, not a length limit.
 * **Frames must fit Chrome.** A host -> browser frame is capped at 1 MB, so a
   sentence whose WAV would exceed ``FRAME_SAFE_B64`` is split at a **sample**
   boundary into several WAV frames carrying consecutive slices of the same
@@ -67,6 +75,27 @@ CACHE_BYTES = 128 * 1024 * 1024
 
 CLOSE_PUNCT = ",;:\u2014\u2013"  # , ; : — –
 STOP_PUNCT = ".!?\u2026"  # . ! ? …
+
+# Internal VieNeu chunk budget. The library runs normalize_to_chunks_v3_with_gaps
+# BEFORE synthesis; Vietnamese number/date/abbreviation expansion can make a
+# short segment several times longer ("10/2025" -> "mười năm hai nghìn không
+# trăm hai mươi lăm"). Too small a max_chars splits that normalized sentence
+# again and inserts "." + ~0.5 s gaps - the "pause where there was no
+# punctuation" bug. The host already splits at real punctuation/newlines, so
+# this is only a safety net and must stay far above the raw text length.
+# (The previous 4x+64 heuristic was exceeded by dense date/number strings.)
+INFER_MIN_MAX_CHARS = 2048
+INFER_MAX_CHARS_MULTIPLIER = 20
+INFER_MAX_CHARS_SLACK = 512
+
+
+def infer_max_chars(text: str) -> int:
+    """Wide internal chunk budget so VieNeu never re-chunks a host segment."""
+    return max(
+        INFER_MIN_MAX_CHARS,
+        len(text) * INFER_MAX_CHARS_MULTIPLIER + INFER_MAX_CHARS_SLACK,
+    )
+
 
 _SENTENCE_BOUNDARY = re.compile(
     r"(?:(?<=[.!?\u2026])\s+)|(?:(?<=[,;:\u2014\u2013])\s+)|(?:\n+)"
@@ -187,11 +216,13 @@ def split_sentences(text: str) -> list[tuple[str, int]]:
 
     Boundaries are real punctuation only: after ``.!?…``, after ``,;:—–``, and
     at newlines. The punctuation stays inside the emitted text so the model can
-    still use it for intonation. A long sentence with no punctuation is kept
-    whole - splitting it at a character limit (formerly 90 chars) made the
-    model restart mid-sentence with no audible justification. The transport
-    frame size limit is handled in :meth:`TtsEngine.sentence_frames` by slicing
-    the generated PCM, not the text.
+    still use it for intonation. A clause boundary at ``,;:—–`` intentionally
+    produces its own model call plus a 150 ms tail pause: that is a real
+    punctuation pause. A long sentence with no punctuation is kept whole -
+    splitting it at a character limit (formerly 90 chars) made the model restart
+    mid-sentence with no audible justification. The transport frame size limit
+    is handled in :meth:`TtsEngine.sentence_frames` by slicing the generated
+    PCM, not the text.
     """
     normalized = normalize_text(text)
     if not normalized:
@@ -478,11 +509,12 @@ class TtsEngine:
         tts = self.load()
         started = time.time()
         # The model's default max_new_frames (300 = 24 s) would truncate a long
-        # unpunctuated sentence, and max_chars=len(text) could still split it
-        # internally after text normalisation expands numbers/abbreviations.
-        # Scale both with the text; the library still binds max_new_frames by
-        # its own per-phoneme expectation cap.
-        max_chars = max(1, len(text) * 4 + 64)
+        # unpunctuated sentence; scale it with the text (the library still binds
+        # it by its own per-phoneme expectation cap). max_chars is a wide safety
+        # net (infer_max_chars): VieNeu normalises digits/dates/abbreviations
+        # before chunking and a tight budget made it re-split a segment with
+        # inserted "."/silence even though the host saw no punctuation there.
+        max_chars = infer_max_chars(text)
         max_new_frames = max(300, len(text) * 16 + 300)
         with self._infer_lock:
             audio = tts.infer(

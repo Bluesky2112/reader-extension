@@ -28,7 +28,11 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
   kế tiếp có `first_frame` **0,66–0,91 s** (0,25–0,85 s ở các E2E run trước) thay vì 1,4–3,0 s.
   Tắt preload thì host nhận EOF ngay, không tự spawn lại, và lần đọc sau nạp nguội.
 - **Ngắt nghỉ đúng dấu câu**: host chèn khoảng lặng thật vào PCM — phẩy/mệnh đề 150 ms,
-  kết câu 420 ms, hết đoạn 600 ms — và vẫn giữ nguyên dấu câu cho model.
+  kết câu 420 ms, hết đoạn 600 ms — và vẫn giữ nguyên dấu câu cho model. Tách mệnh đề tại
+  `, ; : — –` là chủ ý (pause ở dấu câu thật); trong mỗi đoạn `infer_max_chars()` đủ rộng để
+  VieNeu không tự chia chunk sau normalize (số/ngày/từ viết tắt) và chèn `.`/silence ở chỗ
+  không có dấu câu. *Lưu ý giới hạn VieNeu:* `10/2025` bị đọc thành "mười năm hai nghìn
+  không trăm hai mươi lăm" — muốn đúng ngày tháng, viết "tháng 10 năm 2025" trong văn bản.
 - **Dự phòng giọng hệ điều hành**: host chưa cài, `MODEL_MISSING`/`VOICES_MISSING`/
   `LICENSE_REFUSED`, host chết giữa câu, hoặc nạp model quá lâu ⇒ đọc bằng `speechSynthesis`,
   có toast nêu lý do; watchdog 35 s không để UI treo.
@@ -76,6 +80,25 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
    mở tab mới hoặc F5 tab đó. E2E (`npm run test:e2e`) luôn dùng tab mới để kiểm chứng.
 3. Popup phải hiện **25 giọng**, mặc định `Adam bựa`, và báo `VieNeu (native)`.
 4. Bôi đen văn bản → **🔊 Đọc**.
+
+### Cập nhật host sau khi pull/merge code `host/`
+
+Merge repo **không** tự cập nhật bản host đã cài trong `%LOCALAPPDATA%\ReadAloudLite\host`
+(native manifest trỏ vào bản copy đó), và tiến trình python đang chạy còn giữ
+`tts_engine.py` cũ trong RAM. Khi code `host/` thay đổi, làm đủ 4 bước:
+
+1. Chạy lại installer từ thư mục gốc repo:
+   `powershell -ExecutionPolicy Bypass -File .\host\install.ps1`
+2. Kill host python cũ đang giữ module (hoặc **Reload** extension):
+   ```powershell
+   Get-Process python -ErrorAction SilentlyContinue |
+     Where-Object { $_.Path -like '*\Scripts\python.exe' } | Stop-Process
+   ```
+3. **Reload** extension trong `edge://extensions` / `chrome://extensions`.
+4. **Reload tab** đang đọc rồi bôi đen đọc lại.
+
+Kiểm tra đã đúng bản: so `(Get-FileHash "$env:LOCALAPPDATA\ReadAloudLite\host\tts_engine.py").Hash`
+với `host\tts_engine.py` trong repo.
 
 Gỡ: `powershell -ExecutionPolicy Bypass -File .\host\uninstall.ps1` — đọc cảnh báo về
 venv/model nằm trong `%LOCALAPPDATA%\ReadAloudLite` (bị xoá cùng thư mục cài host) ở

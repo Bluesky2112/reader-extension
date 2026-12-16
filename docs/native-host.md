@@ -76,6 +76,27 @@ Gỡ hoàn toàn (lưu ý: `uninstall.ps1` xoá cả `%LOCALAPPDATA%\ReadAloudLi
 powershell -ExecutionPolicy Bypass -File .\host\uninstall.ps1
 ```
 
+### Cập nhật host đã cài (sau khi merge/pull code `host/`)
+
+Merge/pull code trong repo **không** tự cập nhật bản đã cài ở
+`%LOCALAPPDATA%\ReadAloudLite\host` (native manifest trỏ vào bản copy đó) và tiến trình
+python đang chạy vẫn giữ `tts_engine.py` cũ trong RAM. Sau khi đổi code `host/`, làm đủ:
+
+1. Chạy lại installer (copy đè host + sinh lại `launcher.cmd`):
+   `powershell -ExecutionPolicy Bypass -File .\host\install.ps1`
+2. Kill host python cũ đang giữ module (hoặc **Reload** extension):
+   ```powershell
+   Get-Process python -ErrorAction SilentlyContinue |
+     Where-Object { $_.Path -like '*\Scripts\python.exe' } | Stop-Process
+   ```
+3. Reload extension trong `edge://extensions` / `chrome://extensions`.
+4. **Reload tab** đang đọc rồi bôi đen đọc lại.
+
+Kiểm tra khớp phiên bản:
+`(Get-FileHash "$env:LOCALAPPDATA\ReadAloudLite\host\tts_engine.py").Hash` so với
+`host\tts_engine.py` trong repo. Thiếu bước 1 ⇒ vẫn chạy code cũ; thiếu bước 2 ⇒ host cũ
+còn sống trong RAM tới khi port đóng.
+
 ## Kiểm tra nhanh
 
 ```powershell
@@ -103,3 +124,9 @@ Log phải có `prewarm imports ok`, `host start`, `model load ok … sr=48000` 
 - RAM: host giữ model trong tiến trình riêng (**~600–900 MB** khi ấm). Tắt
   "Nạp sẵn VieNeu khi mở trình duyệt" trong popup nếu cần trả RAM; lần đọc đầu sau
   đó sẽ chậm thêm vài giây.
+- Ngắt nghỉ: host chủ ý tách mệnh đề tại `, ; : — –` (+150 ms) vì đó là pause ở dấu câu
+  thật; trong mỗi đoạn, `tts_engine.infer_max_chars()` đủ rộng để normalize số/ngày/từ viết
+  tắt của VieNeu không làm thư viện tự chia chunk và chèn `.`/silence ở chỗ không có dấu
+  câu. **Giới hạn VieNeu:** `10/2025` bị normalize đọc thành "mười năm hai nghìn không trăm
+  hai mươi lăm"; muốn đọc đúng ngày tháng, viết "tháng 10 năm 2025" trong text trước khi gửi
+  host (host không sửa text).

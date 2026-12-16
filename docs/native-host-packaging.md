@@ -9,7 +9,7 @@ Tài liệu này là **nguồn sự thật duy nhất** về protocol; phần d�
 | Hạng mục | Đã làm |
 |---|---|
 | Code host | `host/` (không phải `install/readaloud-lite/host/`): `host.py`, `tts_engine.py`, `_smoke.py`, `install.ps1`, `uninstall.ps1`, `manifest.template.json`, `requirements.txt`, `README.md`. **`launcher.cmd` không nằm trong repo** — `install.ps1` sinh ra nó ở `%LOCALAPPDATA%\ReadAloudLite\host\` (đã `gitignore`) |
-| Cắt câu | Chỉ cắt tại dấu câu thật (`.!?…`, `,;:—–`) và xuống dòng, giữ nguyên dấu câu; **không** cắt theo số ký tự (câu dài không dấu vẫn tổng hợp liền mạch) |
+| Cắt câu | Chỉ cắt tại dấu câu thật (`.!?…`, `,;:—–`) và xuống dòng, giữ nguyên dấu câu; **không** cắt theo số ký tự (câu dài không dấu vẫn tổng hợp liền mạch). Tách mệnh đề tại `,;:—–` (mỗi mệnh đề một model call + 150 ms) là **chủ ý**. `tts_engine.infer_max_chars()` (`max(2048, len*20+512)`) đủ rộng để VieNeu không tự chia chunk sau normalize (số/ngày/từ viết tắt) và chèn `.`/silence ở chỗ không có dấu câu |
 | Chặn kích thước | mỗi `audio_b64` **< 800 000 ký tự**; câu nào vượt thì cắt **PCM** thành các frame liên tiếp (không tổng hợp lại từng nửa) |
 | Snapshot model | resolve bằng **glob** (`snapshots\*\onnx_update`, codec `snapshots\*`), truyền tường minh `onnx_dir`, `codec_dir`, `backbone_repo`; `HF_HOME` trỏ về thư mục model + `HF_HUB_OFFLINE=1` **do host tự set** (`_prepare_env`), launcher chỉ set lại cho chắc |
 | Khởi động | `prewarm_imports()` chạy trên **main thread** trước khi spawn thread nào (numpy/soundfile/huggingface_hub): nạp native module lần đầu trong worker từng bị treo trong `LoadLibrary` trên máy này |
@@ -307,7 +307,9 @@ reader-extension/                  # thư mục gốc repo: extension (load unpa
   host/manifest.template.json        # mẫu manifest native (install.ps1 ghi manifest trực tiếp)
 ```
 
-Zip phát hành `readaloud-lite-<version>.zip` chứa nguyên cây trên. **Không** đóng gói model, `voices.json`, venv, `tests/`, `.scratch/`, và **không** đóng gói `host/launcher.cmd` (file đó sinh ra lúc cài, đã `gitignore`). Nâng cấp: chạy lại `install.ps1` (copy đè `%LOCALAPPDATA%\ReadAloudLite\host` + sinh lại launcher) → **Reload** card extension → mở lại tab. **Đường dẫn registry không đổi** giữa các bản nên không cần gỡ trước. Host cũ giữ RAM tới khi port đóng; nếu còn: `Get-Process python | ? { $_.Path -like '*\Scripts\python.exe' } | Stop-Process`. Host trả `protocol: 1`; extension từ chối `protocol` khác ⇒ "cài lại host".
+Zip phát hành `readaloud-lite-<version>.zip` chứa nguyên cây trên. **Không** đóng gói model, `voices.json`, venv, `tests/`, `.scratch/`, và **không** đóng gói `host/launcher.cmd` (file đó sinh ra lúc cài, đã `gitignore`). **Cập nhật code `host/` (merge/pull repo KHÔNG tự cập nhật host đã cài):** native manifest trỏ `%LOCALAPPDATA%\ReadAloudLite\host\launcher.cmd` nên phải làm đủ 4 bước: (1) chạy lại `powershell -ExecutionPolicy Bypass -File .\host\install.ps1` (copy đè host + sinh lại launcher); (2) kill tiến trình host python cũ đang giữ module `tts_engine.py` trong RAM (`Get-Process python -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*\Scripts\python.exe' } | Stop-Process`) **hoặc** Reload extension; (3) **Reload** card extension trong `edge://extensions`/`chrome://extensions`; (4) **Reload tab** đang đọc rồi bôi đen đọc lại. Kiểm tra khớp: `(Get-FileHash "$env:LOCALAPPDATA\ReadAloudLite\host\tts_engine.py").Hash` so với `host\tts_engine.py` trong repo. **Đường dẫn registry không đổi** giữa các bản nên không cần gỡ trước. Host trả `protocol: 1`; extension từ chối `protocol` khác ⇒ "cài lại host".
+
+**Giới hạn normalize của VieNeu:** `10/2025` được sea-g2p/VieNeu đọc thành "mười năm hai nghìn không trăm hai mươi lăm" (và thời lượng vẫn sạch nhờ `infer_max_chars`), nên nghe sai ngày tháng dù không còn ngắt quãng phi logic. Muốn đọc đúng, viết "tháng 10 năm 2025" trong văn bản trước khi gửi host; host **không** tự sửa text.
 
 ## 8. Cài đặt (happy path)
 
