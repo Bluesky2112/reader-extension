@@ -67,6 +67,7 @@ const readPageButton = $('readPageButton');
 const resumePageButton = $('resumePageButton');
 const restartPageButton = $('restartPageButton');
 const clearPagePositionButton = $('clearPagePositionButton');
+const exportPageButton = $('exportPageButton');
 const pageReadHint = $('pageReadHint');
 const cacheSize = $('cacheSize');
 const clearAudioCacheButton = $('clearAudioCache');
@@ -466,6 +467,7 @@ function renderPageReadState(notice = '') {
   const saved = url ? getSavedPosition(positionStore, url) : null;
   const readable = Boolean(url) && Boolean(pageTab) && typeof pageTab.id === 'number';
   readPageButton.disabled = !readable;
+  if (exportPageButton) exportPageButton.disabled = !readable;
   resumePageButton.hidden = !saved;
   restartPageButton.hidden = !saved;
   clearPagePositionButton.hidden = !saved;
@@ -519,6 +521,25 @@ async function sendReadPageCommand(mode) {
   } catch {
     renderPageReadState(
       'Không đọc được trang này: trình duyệt chặn extension trên trang nội bộ hoặc trang chưa tải xong.',
+    );
+  }
+}
+
+async function sendExportPageCommand() {
+  if (!pageTab || typeof pageTab.id !== 'number') {
+    renderPageReadState();
+    return;
+  }
+  try {
+    await chrome.tabs.sendMessage(
+      pageTab.id,
+      { target: TARGET.UI, type: 'command', action: 'export-page' },
+      { frameId: 0 },
+    );
+    renderPageReadState('Đang tạo tệp WAV từ trang này…');
+  } catch {
+    renderPageReadState(
+      'Không xuất được WAV cho trang này: trình duyệt chặn extension trên trang nội bộ hoặc trang chưa tải xong.',
     );
   }
 }
@@ -591,6 +612,12 @@ restartPageButton.addEventListener('click', () => {
 clearPagePositionButton.addEventListener('click', () => {
   clearPagePosition();
 });
+
+if (exportPageButton) {
+  exportPageButton.addEventListener('click', () => {
+    sendExportPageCommand();
+  });
+}
 
 if (clearAudioCacheButton) {
   clearAudioCacheButton.addEventListener('click', () => {
@@ -812,6 +839,15 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 chrome.runtime.onMessage.addListener((message) => {
   if (!message || message.target !== TARGET.UI) return;
+
+  if (message.type === 'export') {
+    if (message.state === 'done') {
+      renderPageReadState(`Đã tải tệp WAV: ${message.filename}`);
+    } else if (message.state === 'error') {
+      renderPageReadState(message.error || 'Không xuất được tệp WAV.');
+    }
+    return;
+  }
 
   if (message.type === 'playback') {
     if (message.state === 'playing' || message.state === 'paused') {

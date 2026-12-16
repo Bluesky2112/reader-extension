@@ -62,16 +62,22 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
   URL trong `chrome.storage.local` để lần sau **Tiếp tục đọc từ đoạn đã dừng** hoặc **Đọc từ
   đầu**. Xem mục
   [Đọc toàn trang, highlight & nhớ vị trí theo URL](#đọc-toàn-trang-highlight--nhớ-vị-trí-theo-url-text2speak-15).
-- **Đọc nhanh bằng chuột phải / phím tắt / clipboard**: menu chuột phải 4 mục và phím tắt
-  toàn cục `Alt+Shift+R` (đọc đoạn đang chọn), `Alt+Shift+P` (tạm dừng/tiếp tục),
-  `Alt+Shift+S` (dừng đọc); đọc nội dung clipboard qua quyền `clipboardRead`. Xem mục
-  [Phím tắt, menu chuột phải & đọc clipboard](#phím-tắt-menu-chuột-phải--đọc-clipboard).
+- **Đọc nhanh bằng chuột phải / phím tắt / clipboard**: menu chuột phải 5 mục (gồm **Tải audio
+  (.wav)**) và phím tắt toàn cục `Alt+Shift+R` (đọc đoạn đang chọn), `Alt+Shift+P` (tạm
+  dừng/tiếp tục), `Alt+Shift+S` (dừng đọc); đọc nội dung clipboard qua quyền `clipboardRead`.
+  Xem mục [Phím tắt, menu chuột phải & đọc clipboard](#phím-tắt-menu-chuột-phải--đọc-clipboard).
 - **Cache audio trên đĩa & pre-synthesize câu kế tiếp (TEXT2SPEAK-18)**: PCM từng câu được
   lưu theo hash trong `%LOCALAPPDATA%\ReadAloudLite\cache` (mặc định tối đa 256 MB, LRU) để
   đọc lại nhanh kể cả sau khi khởi động lại host; trong một yêu cầu nhiều câu, host tổng hợp
   trước câu kế tiếp song song lúc gửi/phát câu hiện tại. Popup có card **Cache audio** hiển
   thị dung lượng và nút **Xóa cache audio**. Xem mục
   [Cache audio trên đĩa & pre-synthesize câu kế tiếp](#cache-audio-trên-đĩa--pre-synthesize-câu-kế-tiếp-text2speak-18).
+- **Tải audio WAV cho đoạn chọn / toàn trang (TEXT2SPEAK-19)**: menu chuột phải
+  **Tải audio (.wav)** và nút popup **Tải WAV trang này** tổng hợp văn bản qua native host
+  VieNeu thành một tệp WAV 48 kHz / 16-bit / mono, gửi theo khối sang offscreen dựng Blob URL
+  rồi tải về máy (`read-aloud-YYYYMMDD-HHMMSS.wav`, tên an toàn không chứa văn bản). Chỉ dùng native host
+  (giọng hệ điều hành không xuất được tệp); playback đang chạy bị dừng kèm thông báo trước khi
+  xuất. Xem mục [Xuất audio WAV](#xuất-audio-wav-text2speak-19).
 - **Offline & riêng tư**: không HTTP, không telemetry, không API key. Host chỉ đọc model/voices
   trên đĩa, ghi log `%LOCALAPPDATA%\ReadAloudLite\host.log` và cache audio trong
   `%LOCALAPPDATA%\ReadAloudLite\cache` (tên tệp là hash; không ghi nội dung văn bản vào log
@@ -220,7 +226,7 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
   đang mở (trạng thái `playing`/`paused` được lấy từ offscreen trước khi chọn `tts/pause` hay
   `tts/resume`).
 
-- **Menu chuột phải 4 mục** (`chrome.contextMenus`, tạo trong `boot()` khi cài/khởi động lại và
+- **Menu chuột phải 5 mục** (`chrome.contextMenus`, tạo trong `boot()` khi cài/khởi động lại và
   cập nhật enable/disable theo ngữ cảnh):
   1. **Đọc đoạn đang chọn** — chỉ bật khi tab đang tập trung có vùng chọn (content script báo
      `tts/selection` khi selection đổi); bấm vào thì gửi `selectionText` cho content script chạy
@@ -230,12 +236,16 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
   3. **Tạm dừng/Tiếp tục** — chỉ bật khi đang đọc (`playing`/`paused`); gửi `tts/pause` hoặc
      `tts/resume` tới offscreen.
   4. **Dừng đọc** — chỉ bật khi đang đọc; gửi `tts/stop` tới offscreen.
+  5. **Tải audio (.wav)** — chỉ bật khi tab đang tập trung có vùng chọn; gửi command
+     `export-selection` tới **đúng frame được bấm** (`info.frameId`, mặc định 0) thay vì
+     broadcast mọi iframe, để content script tổng hợp vùng chọn qua native host VieNeu và tải
+     tệp WAV (xem mục [Xuất audio WAV](#xuất-audio-wav-text2speak-19)).
 
   Trạng thái bật/tắt được đồng bộ từ event `playback`/`stopped` của offscreen
   (`chrome.contextMenus.update`) và từ thông báo selection của content script.
 
-- **Đọc clipboard theo MV3 (ghi rõ quyền & cách làm)**: manifest xin thêm `contextMenus` và
-  `clipboardRead` (không xin `tabs`/`scripting`/`activeTab`). Service worker không có
+- **Đọc clipboard theo MV3 (ghi rõ quyền & cách làm)**: manifest xin thêm `contextMenus`,
+  `clipboardRead` và `downloads` (không xin `tabs`/`scripting`/`activeTab`). Service worker không có
   `navigator.clipboard` và không có DOM, nên việc đọc clipboard diễn ra trong **offscreen
   document** (message `tts/clipboard/read`, target `offscreen`; offscreen document được tạo với
   lý do `AUDIO_PLAYBACK` + `CLIPBOARD`): thử `navigator.clipboard.readText()` trước, nếu trình
@@ -351,6 +361,77 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
   `tests/native.test.js` và các test cache của task này phủ khóa/cache đĩa, LRU, xóa an
   toàn, protocol `cache_stats`/`clear_cache`, prefetch và UI popup.
 
+## Xuất audio WAV (TEXT2SPEAK-19)
+
+- **Hai lối vào**:
+  - Menu chuột phải **Tải audio (.wav)** (`MENU_IDS.EXPORT_SELECTION`, chỉ bật khi tab đang
+    tập trung có vùng chọn) gửi command `export-selection` + `selectionText` tới **đúng frame
+    được bấm** (`sendToTab(tabId, message, { frameId: info.frameId ?? 0 })`) — không broadcast
+    mọi iframe nên chỉ một content script xử lý, không race `EXPORT_BUSY`/xuất nhầm vùng chọn;
+    lỗi không có vùng chọn → toast *"Chưa có đoạn văn bản nào được chọn."*.
+  - Nút popup **Tải WAV trang này** (`#exportPageButton`, cùng trạng thái bật/tắt với nút Đọc
+    trang) gửi command `export-page` tới frame 0; content script trích nội dung chính bằng
+    `extractMainContent(document)` (cùng heuristic của Đọc toàn trang) rồi xuất phần đầu tối đa
+    3 000 ký tự kèm toast nếu trang dài hơn.
+- **Chỉ native host VieNeu**: WAV được tổng hợp qua đúng native host 48 kHz / 16-bit / mono
+  (cùng voice/tốc độ/tùy chọn pause và cùng pipeline `cleanText` → từ điển → chuẩn hóa tiếng
+  Việt như khi đọc). Engine `system` (giọng hệ điều hành) **không xuất được tệp** → trả lỗi
+  *"Giọng hệ điều hành không xuất được tệp WAV. Hãy chọn VieNeu (native) hoặc chế độ Tự động
+  khi host VieNeu sẵn sàng."*; host chưa cài/chưa kết nối → lỗi *"Chưa kết nối được bộ đọc
+  VieNeu (native host chưa cài hoặc chưa sẵn sàng). Giọng hệ điều hành không xuất được tệp
+  WAV - hãy chạy install.ps1 / scripts\update-host.ps1 rồi thử lại."*.
+- **Thu thập frame trong service worker**: port native nằm ở `background.js` nên bộ thu thập
+  export (`exportJob`) cũng nằm đó, không phụ thuộc offscreen document (có thể bị Chrome đóng
+  sau ~30 s idle). Host trả các frame WAV cho từng câu/lát kích thước, mỗi frame là một tệp WAV
+  hoàn chỉnh (`{ok:true, request_id, seq, final, sample_rate:48000, audio_b64}`) rồi
+  `{ok:true, request_id, done:true}`. Frame của `request_id` export được chặn ngay trong
+  `onHostFrame` trước `relayHostFrame` nên không bao giờ lọt tới player. Background giải base64
+  từng frame, gỡ header 44-byte của mỗi frame (`extractPcmFromWav`), nối PCM đúng thứ tự `seq`
+  (khoảng lặng dấu câu/đoạn đã được host nướng sẵn vào PCM nên giữ nguyên từng mẫu, không rơi/
+  nhân đôi byte) rồi viết một header WAV chuẩn 44-byte (`buildWav` trong `lib/wav.js`).
+- **Tải tệp an toàn qua Blob URL (không dùng `data:` URL)**: service worker không có DOM/
+  `Blob`/`URL.createObjectURL`, và đường `data:` URL của Chrome bị giới hạn IPC (~2 MB) nên
+  không chứa nổi tệp WAV nhiều MB. Vì vậy background chuyển WAV cuối sang offscreen document
+  bằng protocol additive `EXPORT_MSG` trong `lib/constants.js`:
+  `BLOB_START` (`tts/export/blob-start`, `{id}`) mở bộ đệm; `BLOB_CHUNK`
+  (`tts/export/blob-chunk`, `{id, index, bytes_b64}`) gửi từng khối base64 ~1,5 MiB
+  (`BLOB_CHUNK_BYTES = 0x180000` byte, chia hết cho 3 nên mỗi khối không có padding); mỗi
+  message nhỏ gọn, không vượt giới hạn data-URL; `BLOB_COMMIT`
+  (`tts/export/blob-commit`, `{id}`) để offscreen ghép `Blob(parts, {type: WAV_MIME})`, gọi
+  `URL.createObjectURL(blob)` trả `{ok:true, url, bytes}` và hẹn `URL.revokeObjectURL(url)`
+  sau ~60 s. Background gọi `chrome.downloads.download({ url: blobUrl, filename,
+  saveAs:false, conflictAction:'uniquify' })`; manifest xin thêm quyền `downloads`. Tên tệp do
+  `wavFilename()` sinh từ thời gian UTC: `read-aloud-YYYYMMDD-HHMMSS.wav` — chỉ gồm
+  `[a-z0-9.-]`, **không chứa văn bản người dùng**. Lỗi mở/ghi/ghép Blob → `DOWNLOAD_FAILED`
+  (`Không tải được tệp WAV: ...`); không còn đường `data:` URL nào.
+- **Không phá playback đang chạy (dừng có thông báo)**: host chỉ có **một slot tổng hợp**.
+  Trước khi xuất, background kiểm tra trạng thái phát; nếu đang đọc thì gửi `tts/stop` tới
+  offscreen kèm `skipNativeStop: true` (để một lệnh `stop` native muộn không hủy job export),
+  reset trạng thái phát và hiện toast *"Đã dừng đọc để xuất tệp WAV."*. Đọc mới trong lúc
+  export (`MSG.NATIVE_SPEAK`) hoặc lệnh dừng (`MSG.NATIVE_STOP`) sẽ hủy export với lỗi rõ
+  (`SUPERSEDED`: *"Đã hủy xuất WAV vì có lệnh đọc mới."*, `CANCELLED`: *"Đã hủy xuất WAV."*).
+- **Giới hạn & lỗi**: `EXPORT_LIMITS` trong `lib/constants.js` — tối đa **3 000 ký tự** văn bản
+  thô (content script cắt ở ranh giới từ và báo toast; background chặn sớm input thô > 3 000
+  bằng `TOO_LONG`). Tiền xử lý (`cleanText`/từ điển/chuẩn hóa ngày-giờ-`%`-số thập phân) có thể
+  làm văn bản đã ≤ 3 000 phình to hơn: khi đó background **không** báo `TOO_LONG` mà cắt phần
+  đã chuẩn hóa ở ranh giới từ (khoảng trắng/xuống dòng) còn **3 000 ký tự đầu** rồi mới gửi
+  host (`speak`), khớp toast *"chỉ xuất WAV phần đầu"* của content. Ngoài ra tối đa **24 MB**
+  PCM/WAV (tệp cuối +44 byte header; vượt → `TOO_LARGE` kèm dừng host), **timeout 10 phút**
+  (`TIMEOUT`, dừng host). Các mã khác: `EXPORT_BUSY`, `EMPTY_TEXT`,
+  `BAD_FRAME` (frame WAV hỏng → dừng host), `NO_AUDIO` (host xong mà không có frame),
+  `DOWNLOAD_FAILED` (lỗi `chrome.downloads`), `NATIVE_UNAVAILABLE`, `HOST_CRASHED`,
+  `HOST_STOPPED`. Khi export chạy, background giữ host sống kể cả khi offscreen đã đóng/preload
+  tắt (`onAudioDocumentGone`).
+- **Sự kiện & toast**: background phát event `{type:'export', state:'done', filename}` hoặc
+  `{type:'export', state:'error', code, error}` tới tab + popup; content hiện *"Đã tải tệp WAV:
+  &lt;filename&gt;"* / thông báo lỗi, popup cập nhật dòng trạng thái card Đọc toàn trang. Kết
+  quả khởi động export trả `{ok:true, started:true}` (toast *"Đang tạo tệp WAV…"*) hoặc
+  `{ok:false, code, error}`.
+- **Riêng tư**: không ghi nội dung văn bản vào log, thông báo lỗi, tên tệp hay `console.*`;
+  lỗi chỉ nêu mã lỗi/thông điệp chung. `lib/wav.js` là module thuần (không Node `Buffer`/`fs`,
+  chạy Node 22 + browser) có `parseWav`, `extractPcmFromWav`, `buildWavHeader`, `buildWav`,
+  `mergeWavFrames`, `bytesToBase64`/`base64ToBytes`, `wavFilename`.
+
 ## Cài đặt
 
 > Hướng dẫn đầy đủ từ **máy trống** (tải gì, tải ở đâu, lệnh từng bước, cấu hình, kiểm tra,
@@ -437,6 +518,7 @@ lib/constants.js        Kiểu dữ liệu/giá trị mặc định dùng chung 
 lib/native.js           Hằng số + tiện ích native messaging (thuần JS, test được bằng Node).
 lib/text.js             Cắt câu/mệnh đề cho fallback giọng OS (có kiểm thử).
 lib/playback.js         Hàng đợi phát gapless, hỗ trợ playbackRate (có kiểm thử).
+lib/wav.js              Ghép PCM các frame WAV của host, tạo header WAV 48 kHz/16-bit/mono, base64, tên tệp an toàn (có kiểm thử).
 host/host.py            Vòng stdio native host: 4-byte LE + UTF-8 JSON, worker + watchdog.
 host/tts_engine.py      Nạp lười VieNeu, 25 giọng, chia câu, PCM 16-bit mono 48 kHz, cache RAM + cache đĩa PCM.
 host/install.ps1        Cài host, ghi registry HKCU (idempotent, không cần admin).

@@ -17,6 +17,10 @@
   // longer request is answered `TOO_LONG` (fatal), so the extra text is cut here
   // and the user is told, instead of the read failing.
   const MAX_TEXT_LENGTH = 20_000;
+  // Mirrors EXPORT_LIMITS.maxChars in lib/constants.js (content scripts cannot
+  // import constants): WAV export sends at most this many characters; the
+  // background enforces the same cap again after speech preprocessing.
+  const EXPORT_MAX_CHARS = 3000;
   const CONTENT_VERSION = '3.1.0';
 
   // [article-helpers:start]
@@ -697,6 +701,42 @@
     return (lastSpace > 0 ? cut.slice(0, lastSpace) : cut).trim();
   };
 
+  // Normalise + trim text for WAV export and cut it at a word boundary to
+  // EXPORT_MAX_CHARS. Only the truncation fact is returned; no text is logged.
+  function limitExportText(text) {
+    const raw = String(text ?? '')
+      .replace(/\u00a0/g, ' ')
+      .replace(/\r\n?/g, '\n')
+      .replace(/[ \t]+/g, ' ')
+      .replace(/ ?\n[ \t]*(?:\n[ \t]*)+/g, '\n')
+      .replace(/^[\s]+|[\s]+$/g, '');
+    if (raw.length <= EXPORT_MAX_CHARS) return { text: raw, truncated: false };
+    const cut = raw.slice(0, EXPORT_MAX_CHARS);
+    const lastSpace = cut.lastIndexOf(' ');
+    return { text: (lastSpace > 0 ? cut.slice(0, lastSpace) : cut).trim(), truncated: true };
+  }
+
+  // Ask the background to synthesize `text` through the native host and save
+  // one WAV file. `tts/export` is EXPORT_MSG.START in lib/constants.js.
+  async function exportWav(text) {
+    const payload = String(text ?? '').trim();
+    if (!payload) return;
+    try {
+      const response = await chrome.runtime.sendMessage({
+        target: 'background',
+        type: 'tts/export',
+        text: payload,
+      });
+      if (response?.ok === false) {
+        showToast(response.error || 'Không xuất được tệp WAV.', 6000);
+      } else if (response?.ok) {
+        showToast('Đang tạo tệp WAV…', 2500);
+      }
+    } catch (error) {
+      showToast(`Không kết nối được extension: ${error?.message || error}`, 5000);
+    }
+  }
+
   function selectionPresence() {
     const selection = window.getSelection?.();
     if (!selection || selection.isCollapsed) return false;
@@ -1235,6 +1275,47 @@
       // Only the top frame extracts and reads the page; iframes stay quiet.
       if (typeof window !== 'undefined' && window.top && window.top !== window) return;
       startPageReading(message.mode === 'resume' ? 'resume' : 'start');
+      return;
+    }
+    if (action === 'export-selection') {
+      const text = selectedText() || normaliseRawText(message.text);
+      if (!text) {
+        showToast('Chưa có đoạn văn bản nào được chọn.', 4000);
+        return;
+      }
+      const limited = limitExportText(text);
+      if (limited.truncated) {
+        showToast(
+          `Văn bản dài hơn ${EXPORT_MAX_CHARS.toLocaleString('vi-VN')} ký tự - chỉ xuất WAV phần đầu.`,
+          4000,
+        );
+      }
+      exportWav(limited.text);
+      return;
+    }
+    if (action === 'export-page') {
+      // Only the top frame extracts and exports the page; iframes stay quiet.
+      if (typeof window !== 'undefined' && window.top && window.top !== window) return;
+      let extracted;
+      try {
+        extracted = extractMainContent(document);
+      } catch (error) {
+        showToast(`Không đọc được nội dung trang: ${error?.message || error}`, 5000);
+        return;
+      }
+      if (!extracted || !extracted.segments?.length || !extracted.text) {
+        showToast('Không tìm thấy nội dung chính để xuất WAV.', 5000);
+        return;
+      }
+      const limited = limitExportText(extracted.text);
+      if (!limited.text) {
+        showToast('Không tìm thấy nội dung chính để xuất WAV.', 5000);
+        return;
+      }
+      if (extracted.truncated || limited.truncated) {
+        showToast('Nội dung trang dài hơn 3.000 ký tự - chỉ xuất WAV phần đầu.', 4000);
+      }
+      exportWav(limited.text);
     }
   }
 
@@ -1247,6 +1328,16 @@
     }
     if (message.type === 'command') {
       handleCommand(message);
+      return;
+    }
+    // WAV export progress/result from the background (TEXT2SPEAK-19). Not a
+    // playback event: it does not touch the watchdog or the read UI.
+    if (message.type === 'export') {
+      if (message.state === 'done') {
+        showToast(`Đã tải tệp WAV: ${message.filename}`, 6000);
+      } else if (message.state === 'error') {
+        showToast(message.error || 'Không xuất được tệp WAV.', 7000);
+      }
       return;
     }
 
