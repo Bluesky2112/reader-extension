@@ -42,6 +42,7 @@ Design rules enforced here:
 from __future__ import annotations
 
 import glob
+import hashlib
 import io
 import json
 import math
@@ -104,6 +105,14 @@ _PAUSE_BOUNDS = {
 
 CACHE_ITEMS = 64
 CACHE_BYTES = 128 * 1024 * 1024
+
+# Disk PCM cache (TEXT2SPEAK-18): raw little-endian float32 mono 48 kHz PCM per
+# synthesised sentence, stored under %LOCALAPPDATA%\ReadAloudLite\cache with a
+# sha256 hash file name. A hit survives a host restart; a failure is non-fatal.
+CACHE_DIR_NAME = "cache"
+CACHE_DISK_BYTES = 256 * 1024 * 1024
+CACHE_ENV_MB = "READALOUD_CACHE_MB"
+CACHE_FORMAT_VERSION = 1
 
 CLOSE_PUNCT = ",;:\u2014\u2013"  # , ; : — –
 STOP_PUNCT = ".!?\u2026"  # . ! ? …
@@ -213,6 +222,251 @@ def launcher_defaults(path: str | None = None) -> dict:
     except OSError:
         pass
     return values
+
+
+# ---------------------------------------------------------------------------
+# Disk PCM cache (TEXT2SPEAK-18)
+# ---------------------------------------------------------------------------
+
+
+def cache_dir_path() -> str:
+    """Directory holding the disk PCM cache: %LOCALAPPDATA%\\ReadAloudLite\\cache."""
+    return os.path.join(log_dir(), CACHE_DIR_NAME)
+
+
+def cache_max_bytes() -> int:
+    """Disk-cache cap in bytes: READALOUD_CACHE_MB (MB), default 256 MB.
+
+    Missing, blank, invalid, non-finite or negative values fall back to the
+    default; ``0`` is valid and disables the disk cache (no reads/writes, while
+    ``clear_cache`` still empties the directory).
+    """
+    raw = os.environ.get(CACHE_ENV_MB)
+    if raw is None:
+        return CACHE_DISK_BYTES
+    text = str(raw).strip()
+    if not text:
+        return CACHE_DISK_BYTES
+    try:
+        megabytes = float(text)
+    except (TypeError, ValueError):
+        return CACHE_DISK_BYTES
+    if not math.isfinite(megabytes) or megabytes < 0:
+        return CACHE_DISK_BYTES
+    try:
+        scaled = megabytes * 1024 * 1024
+        if not math.isfinite(scaled):
+            return CACHE_DISK_BYTES
+        return int(scaled)
+    except (OverflowError, ValueError):
+        return CACHE_DISK_BYTES
+
+
+def cache_key(voice_id: str, text: str) -> str:
+    """sha256 hex (64 lowercase hex chars) of one sentence's cache identity.
+
+    The raw PCM for a sentence is independent of the pause options (pauses are
+    appended later in :meth:`TtsEngine._pcm_with_pause`) and of the playback
+    rate (applied in the browser), so the audio-affecting key is
+    version + model + sample rate + voice + sentence text. The file name is the
+    hash only - never the text or the voice id.
+    """
+    payload = "\x00".join(
+        [
+            f"v{CACHE_FORMAT_VERSION}",
+            DEFAULT_MODEL,
+            str(SAMPLE_RATE),
+            str(voice_id),
+            str(text),
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+_CACHE_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
+_CACHE_FINAL_RE = re.compile(r"^[0-9a-f]{64}\.pcm$")
+_CACHE_OWNED_RE = re.compile(r"^[0-9a-f]{64}(?:\.[0-9]+)?\.(?:pcm|tmp)$")
+
+
+class DiskCache:
+    """%LOCALAPPDATA%\\ReadAloudLite\\cache: hash-named PCM files, LRU by mtime,
+    atomic temp+os.replace, safe clear. Non-fatal: all OS errors swallowed."""
+
+    def __init__(self, directory: str | None = None, max_bytes: int | None = None):
+        self.directory = directory or cache_dir_path()
+        self.max_bytes = cache_max_bytes() if max_bytes is None else int(max_bytes)
+        self._lock = threading.Lock()
+
+    @property
+    def enabled(self) -> bool:
+        return self.max_bytes > 0
+
+    @staticmethod
+    def _valid_key(key: str) -> bool:
+        return isinstance(key, str) and bool(_CACHE_KEY_RE.fullmatch(key))
+
+    def path_for(self, key: str) -> str:
+        return os.path.join(self.directory, f"{key}.pcm")
+
+    def get(self, key: str) -> bytes | None:
+        """Read one cached PCM file, touching its mtime for LRU ordering."""
+        if not self.enabled or not self._valid_key(key):
+            return None
+        path = self.path_for(key)
+        try:
+            with self._lock:
+                try:
+                    with open(path, "rb") as handle:
+                        data = handle.read()
+                except OSError:
+                    return None
+                if not data:
+                    return None
+                try:
+                    os.utime(path, None)
+                except OSError:
+                    pass
+                return data
+        except Exception:  # noqa: BLE001 - cache is never fatal
+            return None
+
+    def put(self, key: str, data: bytes) -> bool:
+        """Atomically store one PCM file and evict LRU files over the cap."""
+        if not self.enabled or not self._valid_key(key):
+            return False
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            return False
+        try:
+            if len(data) > self.max_bytes:
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+        tmp = os.path.join(self.directory, f"{key}.{os.getpid()}.tmp")
+        final = self.path_for(key)
+        try:
+            with self._lock:
+                try:
+                    os.makedirs(self.directory, exist_ok=True)
+                    with open(tmp, "wb") as handle:
+                        handle.write(data)
+                        handle.flush()
+                        try:
+                            os.fsync(handle.fileno())
+                        except OSError:
+                            pass
+                    os.replace(tmp, final)
+                except OSError:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                    return False
+                try:
+                    self._evict_locked(protect=final)
+                except Exception:  # noqa: BLE001 - eviction is best-effort
+                    pass
+                return True
+        except Exception:  # noqa: BLE001 - cache is never fatal
+            return False
+
+    def _evict_locked(self, protect: str | None = None) -> None:
+        """Delete the oldest cache-owned .pcm files until the cap is met."""
+        try:
+            entries: list[tuple[int, str, int]] = []
+            total = 0
+            with os.scandir(self.directory) as iterator:
+                for entry in iterator:
+                    try:
+                        if not _CACHE_FINAL_RE.fullmatch(entry.name):
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    total += info.st_size
+                    entries.append((info.st_mtime_ns, entry.path, info.st_size))
+            if total <= self.max_bytes:
+                return
+            entries.sort(key=lambda item: item[0])
+            protected = os.path.normcase(os.path.abspath(protect)) if protect else None
+            while total > self.max_bytes and entries:
+                _mtime, path, size = entries.pop(0)
+                if protected is not None and os.path.normcase(os.path.abspath(path)) == protected:
+                    continue
+                try:
+                    os.remove(path)
+                except OSError:
+                    continue
+                total -= size
+        except Exception:  # noqa: BLE001 - eviction is best-effort
+            return
+
+    def stats(self) -> dict:
+        """Bytes/files currently on disk plus the configured cap. Never raises."""
+        result = {
+            "bytes": 0,
+            "files": 0,
+            "max_bytes": self.max_bytes,
+            "enabled": self.enabled,
+        }
+        try:
+            total = 0
+            count = 0
+            with os.scandir(self.directory) as iterator:
+                for entry in iterator:
+                    try:
+                        if not _CACHE_FINAL_RE.fullmatch(entry.name):
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        size = entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+                    total += size
+                    count += 1
+            result["bytes"] = total
+            result["files"] = count
+        except OSError:
+            pass
+        except Exception:  # noqa: BLE001
+            pass
+        return result
+
+    def clear(self) -> dict:
+        """Delete only cache-owned regular files (`<hash>.pcm` / `<hash>.*.tmp`).
+
+        Never recurses, never follows symlinks and never touches subdirectories
+        or unrelated files. Missing directory -> zero counts. Never raises.
+        """
+        removed_files = 0
+        removed_bytes = 0
+        try:
+            with self._lock:
+                entries = []
+                try:
+                    with os.scandir(self.directory) as iterator:
+                        entries = list(iterator)
+                except OSError:
+                    entries = []
+                for entry in entries:
+                    try:
+                        if not _CACHE_OWNED_RE.fullmatch(entry.name):
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        size = entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+                    try:
+                        os.remove(entry.path)
+                    except OSError:
+                        continue
+                    removed_files += 1
+                    removed_bytes += size
+        except Exception:  # noqa: BLE001 - cache is never fatal
+            pass
+        return {"files": removed_files, "bytes": removed_bytes}
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +627,14 @@ def b64_len(raw: bytes) -> int:
 class TtsEngine:
     """Lazy wrapper around ``vieneu`` with an LRU sentence cache."""
 
-    def __init__(self, model_root: str | None = None, voices_file: str | None = None, threads: int = 4):
+    def __init__(
+        self,
+        model_root: str | None = None,
+        voices_file: str | None = None,
+        threads: int = 4,
+        cache_dir: str | None = None,
+        cache_bytes: int | None = None,
+    ):
         # Explicit argument > environment > values baked into launcher.cmd.
         defaults = launcher_defaults()
         self.model_root = model_root or os.environ.get("READALOUD_MODEL") or defaults.get("READALOUD_MODEL", "")
@@ -390,6 +651,9 @@ class TtsEngine:
 
         self._cache: "OrderedDict[tuple[str, str], object]" = OrderedDict()
         self._cache_bytes = 0
+        self._cache_lock = threading.Lock()
+        # Persisted per-sentence PCM cache (TEXT2SPEAK-18); failures are non-fatal.
+        self._disk = DiskCache(cache_dir, cache_bytes)
 
     # -- state ------------------------------------------------------------
 
@@ -590,26 +854,51 @@ class TtsEngine:
     # -- synthesis --------------------------------------------------------
 
     def _cache_get(self, key: tuple[str, str]):
-        value = self._cache.get(key)
-        if value is not None:
-            self._cache.move_to_end(key)
-        return value
+        with self._cache_lock:
+            value = self._cache.get(key)
+            if value is not None:
+                self._cache.move_to_end(key)
+            return value
 
     def _cache_put(self, key: tuple[str, str], pcm) -> None:
-        previous = self._cache.pop(key, None)
-        if previous is not None:
-            self._cache_bytes -= int(getattr(previous, "nbytes", 0))
-        self._cache[key] = pcm
-        self._cache_bytes += int(getattr(pcm, "nbytes", 0))
-        while len(self._cache) > CACHE_ITEMS or self._cache_bytes > CACHE_BYTES:
-            _, dropped = self._cache.popitem(last=False)
-            self._cache_bytes -= int(getattr(dropped, "nbytes", 0))
+        with self._cache_lock:
+            previous = self._cache.pop(key, None)
+            if previous is not None:
+                self._cache_bytes -= int(getattr(previous, "nbytes", 0))
+            self._cache[key] = pcm
+            self._cache_bytes += int(getattr(pcm, "nbytes", 0))
+            while len(self._cache) > CACHE_ITEMS or self._cache_bytes > CACHE_BYTES:
+                _, dropped = self._cache.popitem(last=False)
+                self._cache_bytes -= int(getattr(dropped, "nbytes", 0))
 
     def _pcm(self, text: str, voice_id: str):
         key = (voice_id, text)
         cached = self._cache_get(key)
         if cached is not None:
             return cached
+
+        # Disk cache (TEXT2SPEAK-18): a hit from a previous host process is
+        # decoded and returned without loading the model or running inference.
+        try:
+            disk_key = cache_key(voice_id, text)
+            encoded = self._disk.get(disk_key)
+        except Exception as error:  # noqa: BLE001 - cache is never fatal
+            disk_key = None
+            encoded = None
+            _log(f"cache read skipped: {type(error).__name__}")
+        if encoded:
+            try:
+                pcm = self._decode_pcm(encoded)
+            except Exception as error:  # noqa: BLE001
+                pcm = None
+                _log(f"cache decode failed: {type(error).__name__}")
+            if pcm is not None and len(pcm) > 0:
+                self._cache_put(key, pcm)
+                _log(
+                    "cache hit voice=%s chars=%d audio_s=%.2f"
+                    % (voice_id, len(text), len(pcm) / SAMPLE_RATE)
+                )
+                return pcm
 
         tts = self.load()
         started = time.time()
@@ -637,11 +926,59 @@ class TtsEngine:
             pcm = audio
 
         self._cache_put(key, pcm)
+        try:
+            if disk_key is not None:
+                self._disk.put(disk_key, self._encode_pcm(pcm))
+        except Exception as error:  # noqa: BLE001 - cache is never fatal
+            _log(f"cache write skipped: {type(error).__name__}")
         _log(
             "synth ok voice=%s chars=%d audio_s=%.2f took=%.2fs"
             % (voice_id, len(text), len(pcm) / SAMPLE_RATE, time.time() - started)
         )
         return pcm
+
+    @staticmethod
+    def _encode_pcm(pcm) -> bytes:
+        """Raw little-endian float32 PCM bytes (no WAV header)."""
+        try:
+            import numpy as np
+        except Exception:  # pragma: no cover - numpy is a vieneu dependency
+            from array import array
+
+            return array("f", pcm).tobytes()
+        return np.asarray(pcm, dtype="<f4").tobytes()
+
+    @staticmethod
+    def _decode_pcm(data):
+        """Parse raw little-endian float32 PCM bytes; raises on malformed data."""
+        try:
+            import numpy as np
+        except Exception:  # pragma: no cover - numpy is a vieneu dependency
+            from array import array
+
+            samples = array("f")
+            samples.frombytes(data)
+            return samples
+        return np.frombuffer(data, dtype="<f4").astype("float32", copy=True)
+
+    def cache_stats(self) -> dict:
+        """Disk cache summary for the host protocol (`cache_stats`)."""
+        try:
+            return self._disk.stats()
+        except Exception:  # noqa: BLE001 - cache reporting is non-fatal
+            return {
+                "bytes": 0,
+                "files": 0,
+                "max_bytes": self._disk.max_bytes,
+                "enabled": self._disk.enabled,
+            }
+
+    def clear_cache(self) -> dict:
+        """Remove cache-owned files for the host protocol (`clear_cache`)."""
+        try:
+            return self._disk.clear()
+        except Exception:  # noqa: BLE001 - cache clear is non-fatal
+            return {"files": 0, "bytes": 0}
 
     @staticmethod
     def _encode_wav(pcm) -> bytes:

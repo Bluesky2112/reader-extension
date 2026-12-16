@@ -349,10 +349,13 @@ test('request types: everything the extension posts is handled by the host', () 
   assert.ok(supported, 'host/host.py must declare SUPPORTED_TYPES');
   const types = new Set([...supported[1].matchAll(/["']([a-z_]+)["']/gu)].map((match) => match[1]));
 
-  assert.deepEqual([...types].sort(), ['list_voices', 'ping', 'speak', 'status', 'stop', 'warm']);
+  assert.deepEqual(
+    [...types].sort(),
+    ['cache_stats', 'clear_cache', 'list_voices', 'ping', 'speak', 'status', 'stop', 'warm'],
+  );
 
   // The port lives in the service worker (offscreen documents have no
-  // connectNative), so the six frames it posts are asserted across the two
+  // connectNative), so the eight frames it posts are asserted across the two
   // modules that own the relay.
   const transport = `${read('background.js')}\n${read('offscreen.js')}`;
   for (const type of types) {

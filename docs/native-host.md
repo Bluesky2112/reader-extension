@@ -44,6 +44,20 @@ content.js  →  background.js  →  offscreen.js (AudioContext + hàng đợi)
   `. ! ? …` hay xuống dòng. Popup có 3 slider + checkbox **Đọc mượt**; đổi có hiệu
   lực từ lần đọc kế tiếp. Giọng hệ điều hành (OS fallback) **không** hỗ trợ pause
   tùy chỉnh/đọc mượt (API `speechSynthesis` không có điều khiển khoảng lặng).
+- **Cache audio trên đĩa (TEXT2SPEAK-18)**: host lưu PCM thô (float32 LE, 48 kHz, mono)
+  theo từng câu tại `%LOCALAPPDATA%\ReadAloudLite\cache\`; tên tệp là hash
+  `<sha256>.pcm` (không chứa văn bản/giọng), key = sha256(version + model + sample rate +
+  voice + text câu). Mặc định tối đa **256 MB**, đổi bằng `READALOUD_CACHE_MB` (`0` tắt
+  cache; giá trị sai ⇒ 256); LRU theo mtime, ghi atomic `.tmp` + `os.replace`, mọi lỗi
+  cache đều **không fatal** và log chỉ metadata (không log văn bản). Cache sống qua lần
+  khởi động lại host; xóa an toàn bằng message protocol `clear_cache` (chỉ xóa tệp cache
+  đúng mẫu, không đụng model/giọng/cài đặt), xem dung lượng bằng `cache_stats`.
+- **Pre-synthesize câu kế tiếp (lookahead)**: trong một yêu cầu `speak` nhiều câu, một
+  producer thread tổng hợp câu *k+1* ngay khi frame cuối của câu *k* được xếp hàng — song
+  song với lúc gửi/phát câu *k*; hàng đợi có giới hạn (`PREFETCH_MAX_FRAMES = 4`), độ trễ
+  frame đầu không đổi, `stop`/hủy dừng producer và bỏ frame cũ.
+- Popup có card **Cache audio (VieNeu)** hiển thị dung lượng/số tệp cache hiện tại và nút
+  **Xóa cache audio** (chỉ xóa tệp cache của host, không đụng model/giọng/cài đặt).
 - Guard phía host: **120 s cho lần nạp model** (tự thoát để trình duyệt spawn tiến
   trình mới) và **120 s/câu** khi tổng hợp (`TIMEOUT`).
 - Không có host / host lỗi ⇒ extension đọc bằng giọng hệ điều hành và báo lý do
@@ -142,7 +156,10 @@ Log phải có `prewarm imports ok`, `host start`, `model load ok … sr=48000` 
 
 - Host ghi log tại `%LOCALAPPDATA%\ReadAloudLite\host.log`; **không** ghi nội dung
   văn bản, chỉ `request_id`, độ dài, giọng, thời gian và mã lỗi. Log tự xoay vòng ở
-  2 MB → `host.log.1`.
+  2 MB → `host.log.1`. Host còn ghi cache PCM đã tổng hợp tại
+  `%LOCALAPPDATA%\ReadAloudLite\cache\` với tên tệp là hash (không chứa văn bản); xóa
+  bằng nút **Xóa cache audio** trong popup hoặc `uninstall.ps1` (xoá cả thư mục
+  `ReadAloudLite`).
 - Không có mạng: host đặt `HF_HOME` về thư mục model, `HF_HUB_OFFLINE=1`,
   `TRANSFORMERS_OFFLINE=1` và chỉ đọc model/voices trên đĩa.
 - Host thoát khi trình duyệt đóng stdin (EOF, đo được ~64 ms); watchdog `getppid()`

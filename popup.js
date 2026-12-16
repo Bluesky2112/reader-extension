@@ -1,4 +1,5 @@
 import {
+  CACHE_MSG,
   DEFAULTS,
   DEFAULT_VOICE_ID,
   EXPECTED_HOST_VERSION,
@@ -67,6 +68,9 @@ const resumePageButton = $('resumePageButton');
 const restartPageButton = $('restartPageButton');
 const clearPagePositionButton = $('clearPagePositionButton');
 const pageReadHint = $('pageReadHint');
+const cacheSize = $('cacheSize');
+const clearAudioCacheButton = $('clearAudioCache');
+const cacheStatus = $('cacheStatus');
 
 let settings = { ...DEFAULTS };
 let voiceCatalogue = { voices: [], defaultVoice: DEFAULT_VOICE_ID };
@@ -381,6 +385,74 @@ function warmUp() {
 }
 
 // ---------------------------------------------------------------------------
+// Audio disk cache (TEXT2SPEAK-18)
+// ---------------------------------------------------------------------------
+
+function formatCacheBytes(bytes) {
+  const value = Number(bytes);
+  if (!Number.isFinite(value) || value <= 0) return '0 MB';
+  const megabytes = value / (1024 * 1024);
+  return `${megabytes.toFixed(megabytes < 10 ? 2 : 1)} MB`;
+}
+
+function cacheErrorText(response) {
+  return typeof response?.error === 'string'
+    ? response.error
+    : response?.error?.message || 'host chưa sẵn sàng';
+}
+
+function renderCacheInfo(response) {
+  if (!cacheSize) return;
+  if (!response || response.ok === false) {
+    cacheSize.textContent = `Cache audio: không khả dụng (${cacheErrorText(response)}).`;
+    return;
+  }
+  const files = Number(response.cache_files) || 0;
+  const bytes = Number(response.cache_bytes) || 0;
+  if (response.cache_enabled === false) {
+    cacheSize.textContent = `Cache audio: đang tắt (${files} tệp, ${formatCacheBytes(bytes)}).`;
+    return;
+  }
+  const maxBytes = Number(response.cache_max_bytes) || 0;
+  cacheSize.textContent = `Cache audio: ${formatCacheBytes(bytes)} / ${formatCacheBytes(maxBytes)} (${files} tệp).`;
+}
+
+function setCacheStatus(message, tone = '') {
+  if (!cacheStatus) return;
+  cacheStatus.textContent = message;
+  cacheStatus.className = tone ? `hint ${tone}` : 'hint';
+}
+
+async function refreshCacheInfo() {
+  try {
+    const response = await send({ type: CACHE_MSG.STATS });
+    renderCacheInfo(response);
+  } catch (error) {
+    renderCacheInfo({ ok: false, error: String(error?.message || error) });
+  }
+}
+
+async function clearAudioCache() {
+  if (clearAudioCacheButton) clearAudioCacheButton.disabled = true;
+  setCacheStatus('Đang xóa cache audio…');
+  try {
+    const response = await send({ type: CACHE_MSG.CLEAR });
+    if (!response || response.ok === false) {
+      setCacheStatus(`Không xóa được cache audio: ${cacheErrorText(response)}.`, 'error');
+      return;
+    }
+    const files = Number(response.cleared_files) || 0;
+    const bytes = Number(response.cleared_bytes) || 0;
+    setCacheStatus(`Đã xóa cache audio: ${files} tệp (${formatCacheBytes(bytes)}).`, 'ok');
+    await refreshCacheInfo();
+  } catch (error) {
+    setCacheStatus(`Không xóa được cache audio: ${String(error?.message || error)}.`, 'error');
+  } finally {
+    if (clearAudioCacheButton) clearAudioCacheButton.disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Page reading ("Đọc trang này" + saved position per URL)
 // ---------------------------------------------------------------------------
 
@@ -501,6 +573,7 @@ async function clearPagePosition() {
   await Promise.all([refreshVoices(), refreshStatus()]);
   await initPageRead();
   warmUp();
+  refreshCacheInfo();
 })();
 
 readPageButton.addEventListener('click', () => {
@@ -518,6 +591,12 @@ restartPageButton.addEventListener('click', () => {
 clearPagePositionButton.addEventListener('click', () => {
   clearPagePosition();
 });
+
+if (clearAudioCacheButton) {
+  clearAudioCacheButton.addEventListener('click', () => {
+    clearAudioCache();
+  });
+}
 
 enableToggle.addEventListener('change', () => {
   chrome.storage.sync.set({ isEnabled: enableToggle.checked });

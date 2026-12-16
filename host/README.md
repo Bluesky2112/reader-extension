@@ -13,7 +13,7 @@ create `voices.json` (plus every config flag).
 | File | Purpose |
 |---|---|
 | `host.py` | stdio loop: 4-byte LE length + UTF-8 JSON, threaded router, log, watchdog |
-| `tts_engine.py` | lazy VieNeu load, 25-voice catalogue, sentence split, PCM → WAV, LRU cache |
+| `tts_engine.py` | lazy VieNeu load, 25-voice catalogue, sentence split, PCM → WAV, RAM LRU + disk PCM cache (`%LOCALAPPDATA%\ReadAloudLite\cache`) |
 | `_smoke.py` | standalone synthesis (no protocol) → `%TEMP%\t2s_smoke.wav` |
 | `launcher.cmd` | **not in the repo** (`.gitignore`): `install.ps1` generates it at install time with the detected python, model, voices, UTF-8 and offline env |
 | `manifest.template.json` | native host manifest sample; `install.ps1` writes the real manifest inline (no template read) |
@@ -51,6 +51,7 @@ identically.
 | `HF_HOME` | set to `READALOUD_MODEL` when that folder has `hub\` | derived |
 | `HF_HUB_OFFLINE` / `TRANSFORMERS_OFFLINE` | no network, ever | `1` |
 | `ALLOW_NONCOMMERCIAL` | set to `0`/`false` to refuse the model licence | unset |
+| `READALOUD_CACHE_MB` | disk PCM cache cap in MB; `0` disables the disk cache (clear still works); invalid/blank/negative falls back to 256 | `256` |
 
 Model directories are resolved **by glob**, never hardcoded SHAs:
 
@@ -151,6 +152,8 @@ Requests:
 { "type": "warm",        "request_id": "a4" }
 { "type": "speak",       "request_id": "a5", "text": "…", "voice_id": "Adam bựa", "speed": 1.0 }
 { "type": "stop",        "request_id": "a6" }
+{ "type": "cache_stats", "request_id": "a7" }
+{ "type": "clear_cache", "request_id": "a8" }
 ```
 
 Responses:
@@ -169,6 +172,10 @@ Responses:
 
 { "ok": true, "request_id": "a4", "model_loading": true }        // or model_loaded: true
 { "ok": true, "request_id": "a6", "stopped": true }
+
+{ "ok": true, "request_id": "a7", "cache_bytes": 1048576, "cache_files": 12,
+  "cache_max_bytes": 268435456, "cache_enabled": true }
+{ "ok": true, "request_id": "a8", "cleared_bytes": 1048576, "cleared_files": 12 }
 
 { "ok": true, "request_id": "a5", "seq": 0, "final": false, "sample_rate": 48000,
   "duration_ms": 1110, "audio_b64": "UklGR…" }                   // PCM 16-bit mono WAV, 48 kHz
@@ -189,9 +196,17 @@ Responses:
   ends silently, no frames); `stop` cancels it with `CANCELLED`. Nothing is
   queued.
 - **Threads.** The main thread only reads frames and answers `ping`/`status`/
-  `stop`, so `stop` replies in ~0.0 ms while audio is being synthesised. One
-  worker thread owns the model and writes the frames. A watchdog exits the
-  process if `os.getppid()` changes (orphan guard).
+  `stop`/`cache_stats`/`clear_cache`, so `stop` replies in ~0.0 ms while audio is
+  being synthesised. One worker thread owns the model and writes the frames; for
+  the duration of one multi-sentence `speak` a daemon producer thread synthesises
+  the next sentence (see *Next-sentence pre-synthesis* below). A watchdog exits
+  the process if `os.getppid()` changes (orphan guard).
+- **Cache protocol (additive, TEXT2SPEAK-18).** `cache_stats` returns the disk
+  cache totals/cap/enabled flag; `clear_cache` removes only cache-owned files and
+  returns the removed count/bytes. Both are answered on the main thread, never
+  touch the model or the active read, and are non-fatal: an unexpected failure
+  replies `ok:true` with zeroed values (`cache_enabled:false` for stats) and
+  logs only the error type — no new error code is introduced.
 - **Timeouts.** 120 s per sentence (`TIMEOUT`), 120 s for the whole model load
   (the host logs and exits so the browser spawns a clean process).
 - **Safety.** `import numpy/soundfile` happens on the main thread before any
@@ -227,10 +242,64 @@ count before the year), so the date can sound wrong even though the timing is
 clean. Fixing the wording means rewriting the text (e.g. "tháng 10 năm 2025")
 before it reaches the host; the host deliberately does not modify the text.
 
-Synthesised sentences are cached (LRU, 64 entries / 128 MB, key
+Synthesised sentences are cached in RAM (LRU, 64 entries / 128 MB, key
 `(voice_id, text)`), so re-reading the same passage answers in ~5 ms. Playback
 rate is **not** part of the key: the extension applies speed with
 `AudioBufferSourceNode.playbackRate`.
+
+## Disk PCM cache (TEXT2SPEAK-18)
+
+Synthesised **raw PCM per sentence** is also persisted so a hit survives a host
+restart (and a browser restart):
+
+- **Location:** `%LOCALAPPDATA%\ReadAloudLite\cache\`.
+- **File names:** `<sha256-hex>.pcm` — 64 lowercase hex characters plus `.pcm`;
+  the name is the hash and **never** contains the sentence text or voice id.
+- **Format:** raw little-endian float32 PCM, 48 kHz mono (no WAV header). WAV
+  framing and the punctuation tail pause are added later per request.
+- **Key:** `sha256` of `version + model + sample rate + voice + sentence text`
+  (`CACHE_FORMAT_VERSION`, `DEFAULT_MODEL`, `SAMPLE_RATE`, `voice_id`, `text`,
+  joined by NUL). Pause options are not part of the key (pauses are appended
+  after the cached PCM in `_pcm_with_pause`) and neither is playback rate (the
+  browser applies it).
+- **Cap & eviction:** default **256 MB**, overridable with `READALOUD_CACHE_MB`
+  (MB; `0` disables the disk cache — no reads/writes, while `clear_cache` still
+  empties the directory; blank/invalid/non-finite/negative falls back to 256).
+  Each `get()` touches the file mtime; a write that pushes the total over the
+  cap evicts the oldest cache-owned `.pcm` files by `st_mtime_ns` (never the
+  file just written).
+- **Atomic & safe:** writes go to `<hash>.<pid>.tmp` in the cache directory,
+  are fsynced best-effort and moved into place with `os.replace`.
+- **Non-fatal:** every OS error is swallowed (read miss / skipped write /
+  skipped eviction); cache hits are logged with only `voice`, char count and
+  audio seconds, failures with only the error type name. No sentence text or
+  cache contents ever reach `host.log`.
+- **Ceiling check:** a sentence whose PCM exceeds the whole cap is simply not
+  written. `cache_stats` and `clear_cache` expose the cache to the popup.
+- **Safe clear:** `clear_cache` deletes **only** regular files in the cache
+  directory whose names are cache-owned (`<hash>.pcm` or `<hash>.<pid>.tmp`); it
+  never recurses, never follows symlinks and never touches subdirectories,
+  unrelated files, models, voices or settings.
+
+## Next-sentence pre-synthesis (lookahead prefetch)
+
+Within **one** multi-sentence `speak` request, `host.py`
+(`SentencePrefetcher`) runs a daemon producer thread that synthesises sentences
+in order while the worker thread sends their frames:
+
+- As soon as the last frame of sentence *k* has been queued, the producer starts
+  synthesising sentence *k+1* — in parallel with the worker sending sentence
+  *k*'s frame(s) and the browser playing them.
+- The queue is bounded (`PREFETCH_MAX_FRAMES = 4`); back-pressure just pauses the
+  producer, never reorders frames.
+- Sentence 0 is produced immediately with no pre-work, so first-frame latency is
+  unchanged. Frames are still emitted only for the active, non-cancelled job and
+  `final:true` is still only on the last frame of the last sentence.
+- `stop`/cancel discards queued stale frames, stops the producer promptly and
+  joins it before the job closes; a new `speak` supersedes the old job as before.
+- The 120 s per-sentence watchdog still covers each blocking synthesis step; the
+  producer is the only thread touching the watchdog during a job and it is
+  joined before the next job can start.
 
 ## Verify by hand
 

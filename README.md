@@ -66,8 +66,16 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
   toàn cục `Alt+Shift+R` (đọc đoạn đang chọn), `Alt+Shift+P` (tạm dừng/tiếp tục),
   `Alt+Shift+S` (dừng đọc); đọc nội dung clipboard qua quyền `clipboardRead`. Xem mục
   [Phím tắt, menu chuột phải & đọc clipboard](#phím-tắt-menu-chuột-phải--đọc-clipboard).
+- **Cache audio trên đĩa & pre-synthesize câu kế tiếp (TEXT2SPEAK-18)**: PCM từng câu được
+  lưu theo hash trong `%LOCALAPPDATA%\ReadAloudLite\cache` (mặc định tối đa 256 MB, LRU) để
+  đọc lại nhanh kể cả sau khi khởi động lại host; trong một yêu cầu nhiều câu, host tổng hợp
+  trước câu kế tiếp song song lúc gửi/phát câu hiện tại. Popup có card **Cache audio** hiển
+  thị dung lượng và nút **Xóa cache audio**. Xem mục
+  [Cache audio trên đĩa & pre-synthesize câu kế tiếp](#cache-audio-trên-đĩa--pre-synthesize-câu-kế-tiếp-text2speak-18).
 - **Offline & riêng tư**: không HTTP, không telemetry, không API key. Host chỉ đọc model/voices
-  trên đĩa và ghi log `%LOCALAPPDATA%\ReadAloudLite\host.log` (không ghi nội dung văn bản).
+  trên đĩa, ghi log `%LOCALAPPDATA%\ReadAloudLite\host.log` và cache audio trong
+  `%LOCALAPPDATA%\ReadAloudLite\cache` (tên tệp là hash; không ghi nội dung văn bản vào log
+  hay tên tệp).
 
 ## Điều khiển phát (Tạm dừng/Tiếp tục/đổi tốc độ/giọng)
 
@@ -307,6 +315,42 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
   `body`, trang rỗng, cắt 20 000 ký tự, CSS Highlight + fallback overlay + clear, auto-scroll),
   parity `content.js` ↔ `lib/article.js`, và static pins popup/README.
 
+## Cache audio trên đĩa & pre-synthesize câu kế tiếp (TEXT2SPEAK-18)
+
+- **Vị trí & định dạng**: host lưu PCM thô của từng câu đã tổng hợp tại
+  `%LOCALAPPDATA%\ReadAloudLite\cache`. Tên tệp là `<sha256>.pcm` (64 ký tự hex thường
+  + `.pcm`) — **không chứa văn bản hay giọng**; nội dung là PCM float32 little-endian,
+  48 kHz, mono (không header WAV; WAV và khoảng lặng dấu câu được thêm sau theo từng yêu cầu).
+- **Khóa cache**: `sha256` của `version + model + sample rate + voice + sentence text`
+  (nối bằng NUL). Tùy chọn pause không nằm trong khóa (khoảng lặng được nối sau khi lấy PCM
+  cache) và tốc độ phát cũng không (trình duyệt áp dụng `playbackRate`).
+- **Giới hạn & LRU**: mặc định **256 MB**, đổi bằng biến môi trường `READALOUD_CACHE_MB`
+  (`0` tắt cache đĩa — không đọc/ghi, nhưng **Xóa cache audio** vẫn dọn thư mục; giá trị
+  trống/sai/không hữu hạn/âm ⇒ quay về 256 MB). Mỗi lần đọc cache cập nhật mtime; khi vượt
+  hạn mức, tệp `.pcm` cũ nhất theo mtime bị xoá trước (không xoá tệp vừa ghi).
+- **Ghi atomic & không fatal**: ghi vào `<hash>.<pid>.tmp` rồi `os.replace`; mọi lỗi hệ
+  điều hành của cache đều bị bỏ qua (đọc trượt/không ghi được/không xoá được) — không ảnh
+  hưởng việc đọc. Log chỉ ghi metadata (giọng, số ký tự, số giây audio, tên loại lỗi), không
+  bao giờ ghi văn bản hay nội dung cache. Cache hit tồn tại **sau khi khởi động lại host**.
+- **Pre-synthesize câu kế tiếp (lookahead)**: trong một yêu cầu `speak` nhiều câu, một
+  producer thread tổng hợp câu *k+1* ngay khi frame cuối câu *k* được xếp hàng — bắt đầu
+  trước khi câu *k* gửi xong/phát xong; hàng đợi giới hạn `PREFETCH_MAX_FRAMES = 4`.
+  Câu đầu vẫn tổng hợp ngay không chờ trước nên độ trễ frame đầu không đổi; mọi frame vẫn
+  chỉ phát cho job đang hoạt động và `final:true` chỉ ở frame cuối của câu cuối. `stop`/
+  hủy dừng producer và bỏ các frame cũ còn trong hàng đợi.
+- **Popup**: card **Cache audio (VieNeu)** hiển thị dung lượng/số tệp/hạn mức hiện tại
+  (`cache_stats`) và nút **Xóa cache audio** (`clear_cache`). Xóa an toàn: chỉ xóa tệp cache
+  đúng mẫu trong thư mục cache của host (không đệ quy, không theo symlink), không đụng
+  model/giọng/cài đặt.
+- **Protocol additive**: thêm hai message `cache_stats` →
+  `{ok:true, request_id, cache_bytes, cache_files, cache_max_bytes, cache_enabled}` và
+  `clear_cache` → `{ok:true, request_id, cleared_bytes, cleared_files}`; lỗi cache không
+  tạo mã lỗi mới (trả `ok:true` với giá trị 0/an toàn). Popup gửi `CACHE_MSG.STATS` /
+  `CACHE_MSG.CLEAR` (`lib/constants.js`) qua background → native host.
+- **Kiểm thử**: `tests/tts-engine.test.js` / `tests/host-protocol.test.js` /
+  `tests/native.test.js` và các test cache của task này phủ khóa/cache đĩa, LRU, xóa an
+  toàn, protocol `cache_stats`/`clear_cache`, prefetch và UI popup.
+
 ## Cài đặt
 
 > Hướng dẫn đầy đủ từ **máy trống** (tải gì, tải ở đâu, lệnh từng bước, cấu hình, kiểm tra,
@@ -394,7 +438,7 @@ lib/native.js           Hằng số + tiện ích native messaging (thuần JS, 
 lib/text.js             Cắt câu/mệnh đề cho fallback giọng OS (có kiểm thử).
 lib/playback.js         Hàng đợi phát gapless, hỗ trợ playbackRate (có kiểm thử).
 host/host.py            Vòng stdio native host: 4-byte LE + UTF-8 JSON, worker + watchdog.
-host/tts_engine.py      Nạp lười VieNeu, 25 giọng, chia câu, PCM 16-bit mono 48 kHz, cache.
+host/tts_engine.py      Nạp lười VieNeu, 25 giọng, chia câu, PCM 16-bit mono 48 kHz, cache RAM + cache đĩa PCM.
 host/install.ps1        Cài host, ghi registry HKCU (idempotent, không cần admin).
 host/uninstall.ps1      Gỡ host: xoá registry HKCU + thư mục cài đặt.
 scripts/update-host.ps1 Cập nhật host một lệnh: install lại + dừng đúng host cũ + chạy `_smoke.py`.
