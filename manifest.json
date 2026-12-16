@@ -8,8 +8,30 @@
   "permissions": [
     "storage",
     "offscreen",
-    "nativeMessaging"
+    "nativeMessaging",
+    "contextMenus",
+    "clipboardRead"
   ],
+  "commands": {
+    "read-selection": {
+      "suggested_key": {
+        "default": "Alt+Shift+R"
+      },
+      "description": "Đọc đoạn đang chọn"
+    },
+    "toggle-pause": {
+      "suggested_key": {
+        "default": "Alt+Shift+P"
+      },
+      "description": "Tạm dừng / Tiếp tục đọc"
+    },
+    "stop": {
+      "suggested_key": {
+        "default": "Alt+Shift+S"
+      },
+      "description": "Dừng đọc"
+    }
+  },
   "host_permissions": [
     "<all_urls>"
   ],

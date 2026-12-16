@@ -39,6 +39,10 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
 - **Dự phòng giọng hệ điều hành**: host chưa cài, `MODEL_MISSING`/`VOICES_MISSING`/
   `LICENSE_REFUSED`, host chết giữa câu, hoặc nạp model quá lâu ⇒ đọc bằng `speechSynthesis`,
   có toast nêu lý do; watchdog 35 s không để UI treo.
+- **Đọc nhanh bằng chuột phải / phím tắt / clipboard**: menu chuột phải 4 mục và phím tắt
+  toàn cục `Alt+Shift+R` (đọc đoạn đang chọn), `Alt+Shift+P` (tạm dừng/tiếp tục),
+  `Alt+Shift+S` (dừng đọc); đọc nội dung clipboard qua quyền `clipboardRead`. Xem mục
+  [Phím tắt, menu chuột phải & đọc clipboard](#phím-tắt-menu-chuột-phải--đọc-clipboard).
 - **Offline & riêng tư**: không HTTP, không telemetry, không API key. Host chỉ đọc model/voices
   trên đĩa và ghi log `%LOCALAPPDATA%\ReadAloudLite\host.log` (không ghi nội dung văn bản).
 
@@ -74,6 +78,55 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
 - **Đồng bộ trạng thái**: offscreen phát event `playback` (`idle`/`playing`/`paused`, engine,
   rate, giọng, `tabId`); content cập nhật nhãn nút nổi, popup hiển thị trạng thái
   Đang đọc/Tạm dừng/Chưa đọc và đồng bộ slider tốc độ. Watchdog 35 s không chạy khi tạm dừng.
+
+## Phím tắt, menu chuột phải & đọc clipboard
+
+- **Phím tắt toàn cục** (khai báo trong `manifest.json` → `commands`, xử lý bằng
+  `chrome.commands.onCommand` trong `background.js`):
+
+  | Phím tắt mặc định | Việc | Lệnh (`commands` id) |
+  | --- | --- | --- |
+  | `Alt+Shift+R` | Đọc đoạn đang chọn | `read-selection` |
+  | `Alt+Shift+P` | Tạm dừng / Tiếp tục | `toggle-pause` |
+  | `Alt+Shift+S` | Dừng đọc | `stop` |
+
+  Người dùng **đổi được phím tắt**: mở `chrome://extensions/shortcuts` (hoặc
+  `edge://extensions/shortcuts`), tìm mục **Read Aloud Lite** và gán tổ hợp khác cho 3 lệnh trên;
+  popup cũng liệt kê các phím tắt mặc định này. `Alt+Shift+R` gửi lệnh tới content script của tab
+  đang hoạt động để đọc vùng chọn hiện tại qua đúng pipeline `tts/speak`; `Alt+Shift+P` và
+  `Alt+Shift+S` điều khiển offscreen document nên hoạt động cả khi tab đang đọc không phải tab
+  đang mở (trạng thái `playing`/`paused` được lấy từ offscreen trước khi chọn `tts/pause` hay
+  `tts/resume`).
+
+- **Menu chuột phải 4 mục** (`chrome.contextMenus`, tạo trong `boot()` khi cài/khởi động lại và
+  cập nhật enable/disable theo ngữ cảnh):
+  1. **Đọc đoạn đang chọn** — chỉ bật khi tab đang tập trung có vùng chọn (content script báo
+     `tts/selection` khi selection đổi); bấm vào thì gửi `selectionText` cho content script chạy
+     `startReading()` → `tts/speak` như nút nổi.
+  2. **Đọc từ clipboard** — luôn bật; đọc clipboard rồi gửi text cho content script đọc qua cùng
+     pipeline `tts/speak`.
+  3. **Tạm dừng/Tiếp tục** — chỉ bật khi đang đọc (`playing`/`paused`); gửi `tts/pause` hoặc
+     `tts/resume` tới offscreen.
+  4. **Dừng đọc** — chỉ bật khi đang đọc; gửi `tts/stop` tới offscreen.
+
+  Trạng thái bật/tắt được đồng bộ từ event `playback`/`stopped` của offscreen
+  (`chrome.contextMenus.update`) và từ thông báo selection của content script.
+
+- **Đọc clipboard theo MV3 (ghi rõ quyền & cách làm)**: manifest xin thêm `contextMenus` và
+  `clipboardRead` (không xin `tabs`/`scripting`/`activeTab`). Service worker không có
+  `navigator.clipboard` và không có DOM, nên việc đọc clipboard diễn ra trong **offscreen
+  document** (message `tts/clipboard/read`, target `offscreen`; offscreen document được tạo với
+  lý do `AUDIO_PLAYBACK` + `CLIPBOARD`): thử `navigator.clipboard.readText()` trước, nếu trình
+  duyệt từ chối (document không được focus) thì fallback sang `<textarea>` ẩn +
+  `document.execCommand('paste')` nhờ quyền `clipboardRead`. Kết quả trả về background rồi gửi
+  content script của tab đang dùng.
+- **Lỗi & toast**: clipboard rỗng → toast *"Clipboard trống - hãy sao chép văn bản trước khi
+  đọc."*; clipboard bị chặn/không có quyền → toast *"Không đọc được clipboard: trình duyệt đang
+  chặn hoặc chưa cấp quyền đọc clipboard."*; bấm "Đọc đoạn đang chọn" khi không có selection →
+  toast *"Chưa có đoạn văn bản nào được chọn."*. Văn bản clipboard/selection dài quá 20 000 ký
+  tự được cắt như vùng chọn thường và có toast báo.
+- **Không hồi quy**: nút nổi khi bôi đen, thanh Tạm dừng/Dừng, `Esc` và các flow selection cũ
+  giữ nguyên; menu/shortcut chỉ gọi lại `startReading()` và các message phát đã có.
 
 ## Cài đặt
 

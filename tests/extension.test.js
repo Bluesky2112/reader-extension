@@ -115,13 +115,13 @@ test('manifest.json: MV3, version 3.1.0, every declared entry file exists', () =
   assert.deepEqual([...der.subarray(0, 2)], [0x30, 0x82], 'key must be DER SEQUENCE (long form)');
 });
 
-test('manifest permissions are exactly [storage, offscreen, nativeMessaging]', () => {
+test('manifest permissions are exactly [storage, offscreen, nativeMessaging, contextMenus, clipboardRead]', () => {
   const { permissions } = manifest;
   assert.ok(Array.isArray(permissions));
   assert.deepEqual(
     [...permissions].sort(),
-    ['nativeMessaging', 'offscreen', 'storage'],
-    'permissions must be exactly storage + offscreen + nativeMessaging',
+    ['clipboardRead', 'contextMenus', 'nativeMessaging', 'offscreen', 'storage'],
+    'permissions must be exactly storage + offscreen + nativeMessaging + contextMenus + clipboardRead',
   );
 
   // Nothing the extension does not use: every extra permission is a prompt.

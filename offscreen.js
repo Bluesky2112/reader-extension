@@ -16,6 +16,7 @@
 //     over immediately (engine `auto`), and the host keeps warming behind it.
 
 import {
+  CONTEXT_MSG,
   DEFAULT_LANG,
   DEFAULTS,
   MSG,
@@ -1008,6 +1009,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return respond(handleWarm(message));
     case MSG.VOICES:
       return respond(requestVoices({ ...lastSettings, ...(message.settings || {}) }));
+    case CONTEXT_MSG.READ_CLIPBOARD:
+      return respond(readClipboardText());
     case MSG.NATIVE_FRAME: {
       // The service worker owns the native port; every host frame arrives here
       // from it. A content script reports its tab and must never inject frames.
@@ -1024,6 +1027,48 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
   }
 });
+
+/**
+ * Read the clipboard on behalf of the service worker (workers have no clipboard
+ * API and no DOM). The manifest declares `clipboardRead`; the offscreen document
+ * is created with the CLIPBOARD reason as well as AUDIO_PLAYBACK. Prefer the
+ * async clipboard API, then fall back to a hidden textarea + paste command for
+ * Chromium builds that refuse navigator.clipboard in an unfocused document. An
+ * empty clipboard is `{ ok: true, text: '' }`; a denied/unavailable one is
+ * CLIPBOARD_BLOCKED so the background can toast a distinct message.
+ */
+async function readClipboardText() {
+  try {
+    if (globalThis.navigator?.clipboard?.readText) {
+      const text = await globalThis.navigator.clipboard.readText();
+      return { ok: true, text: typeof text === 'string' ? text : '' };
+    }
+  } catch {
+    // Permission denied / no focus: try the paste command below.
+  }
+
+  try {
+    const area = document.createElement('textarea');
+    area.value = '';
+    area.setAttribute('readonly', '');
+    area.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+    (document.body || document.documentElement)?.appendChild(area);
+    area.focus();
+    area.select();
+    const pasted = typeof document.execCommand === 'function' ? document.execCommand('paste') : false;
+    const text = pasted ? area.value : '';
+    area.remove();
+    if (pasted) return { ok: true, text: typeof text === 'string' ? text : '' };
+  } catch {
+    // Clipboard access is blocked.
+  }
+
+  return {
+    ok: false,
+    code: 'CLIPBOARD_BLOCKED',
+    error: 'Trình duyệt không cho đọc clipboard hoặc chưa cấp quyền clipboardRead.',
+  };
+}
 
 // This document cannot read settings (no `chrome.storage` here), and the WARM
 // that the service worker sends after creating us can arrive before this
