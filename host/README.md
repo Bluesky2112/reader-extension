@@ -61,7 +61,13 @@ Model directories are resolved **by glob**, never hardcoded SHAs:
 
 `tts_engine.py` passes the resolved `onnx_dir`, `codec_dir` and `backbone_repo`
 (=`…\snapshots\<sha>`) into `Vieneu(mode="v3turbo", backend="onnx", threads=4)`
-and calls `infer(text, voice=<id>, max_chars=len(text), apply_watermark=False)`.
+and calls
+`infer(text, voice=<id>, max_chars=infer_max_chars(text), max_new_frames=…, apply_watermark=False)`.
+`infer_max_chars(text)` is deliberately wide (`max(2048, len(text)*20+512)`):
+VieNeu normalises numbers/dates/abbreviations before packing its own chunks, so
+a short segment can expand several times; a tight budget made the library split
+the segment again and insert `.` + silence where the host had seen no
+punctuation.
 
 ## Install / uninstall
 
@@ -98,6 +104,31 @@ explicit `-InstallDir` whose leaf is named `ReadAloudLite` **and** that lives
 under `%LOCALAPPDATA%`; anything else (e.g. a portable install on another drive)
 is refused unless `-Force` is given. Add `-Verbose` to `install.ps1` to print
 every rejected candidate path and why; `-WhatIf` previews without changing anything.
+
+## Cập nhật / nâng cấp host đã cài
+
+Merge/pull code trong repo **không** tự cập nhật bản host đang cài trong
+`%LOCALAPPDATA%\ReadAloudLite\host` — native manifest trỏ vào bản đã copy ở đó,
+và tiến trình python đang chạy còn giữ module `tts_engine.py` cũ trong RAM. Sau
+khi cập nhật code `host/`, làm đủ 4 bước:
+
+1. Chạy lại installer từ thư mục gốc repo (copy đè host + sinh lại `launcher.cmd`):
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\host\install.ps1
+   ```
+2. Tắt tiến trình host python cũ đang giữ module trong RAM (hoặc bấm **Reload**
+   extension trong `edge://extensions`/`chrome://extensions`):
+   ```powershell
+   Get-Process python -ErrorAction SilentlyContinue |
+     Where-Object { $_.Path -like '*\Scripts\python.exe' } | Stop-Process
+   ```
+3. Reload extension (nếu chưa làm ở bước 2).
+4. **Reload tab** đang đọc (content script được inject lại) rồi bôi đen đọc lại.
+
+Thiếu bước 1 thì máy vẫn chạy `tts_engine.py` bản cũ; thiếu bước 2 thì host cũ
+vẫn phục vụ tới khi port đóng. Kiểm tra phiên bản đang cài:
+`(Get-FileHash "$env:LOCALAPPDATA\ReadAloudLite\host\tts_engine.py").Hash` so với
+`host\tts_engine.py` trong repo.
 
 ## Protocol
 
@@ -170,7 +201,11 @@ Responses:
 model can use it for intonation. It never splits at a character count: a long
 sentence without punctuation is synthesised in one call so the prosody stays
 continuous (the old 90-character soft split made the voice stop/restart
-mid-sentence). Each sentence is padded with real silence:
+mid-sentence). Splitting a **clause** after `, ; : — –` into its own model call
++ 150 ms tail silence is intentional: that is a real punctuation pause, not the
+old no-punctuation interruption bug. Inside a segment, `infer_max_chars()` is
+set wide enough that VieNeu's post-normalisation chunker never adds another
+`.`/silence. Each sentence is padded with real silence:
 
 | Boundary | Inserted silence |
 |---|---|
@@ -180,6 +215,12 @@ mid-sentence). Each sentence is padded with real silence:
 
 On top of that the model adds its own 150–350 ms tail, so a comma measures as a
 ~400–500 ms silent run and a full stop as ~760–800 ms in the decoded WAV.
+
+**Known VieNeu limitation — date normalization:** sea-g2p/VieNeu expands
+`10/2025` as "mười năm hai nghìn không trăm hai mươi lăm" (reads the month as a
+count before the year), so the date can sound wrong even though the timing is
+clean. Fixing the wording means rewriting the text (e.g. "tháng 10 năm 2025")
+before it reaches the host; the host deliberately does not modify the text.
 
 Synthesised sentences are cached (LRU, 64 entries / 128 MB, key
 `(voice_id, text)`), so re-reading the same passage answers in ~5 ms. Playback
