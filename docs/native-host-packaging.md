@@ -9,8 +9,8 @@ Tài liệu này là **nguồn sự thật duy nhất** về protocol; phần d�
 | Hạng mục | Đã làm |
 |---|---|
 | Code host | `host/` (không phải `install/readaloud-lite/host/`): `host.py`, `tts_engine.py`, `_smoke.py`, `install.ps1`, `uninstall.ps1`, `manifest.template.json`, `requirements.txt`, `README.md`. **`launcher.cmd` không nằm trong repo** — `install.ps1` sinh ra nó ở `%LOCALAPPDATA%\ReadAloudLite\host\` (đã `gitignore`) |
-| Cắt câu | **90 ký tự**/câu (không phải 120), giữ nguyên dấu câu; soft-split tại dấu cách, không cắt giữa từ |
-| Chặn kích thước | mỗi `audio_b64` **< 800 000 ký tự**; câu nào vượt thì cắt đôi tại dấu cách và tổng hợp từng nửa |
+| Cắt câu | Chỉ cắt tại dấu câu thật (`.!?…`, `,;:—–`) và xuống dòng, giữ nguyên dấu câu; **không** cắt theo số ký tự (câu dài không dấu vẫn tổng hợp liền mạch) |
+| Chặn kích thước | mỗi `audio_b64` **< 800 000 ký tự**; câu nào vượt thì cắt **PCM** thành các frame liên tiếp (không tổng hợp lại từng nửa) |
 | Snapshot model | resolve bằng **glob** (`snapshots\*\onnx_update`, codec `snapshots\*`), truyền tường minh `onnx_dir`, `codec_dir`, `backbone_repo`; `HF_HOME` trỏ về thư mục model + `HF_HUB_OFFLINE=1` **do host tự set** (`_prepare_env`), launcher chỉ set lại cho chắc |
 | Khởi động | `prewarm_imports()` chạy trên **main thread** trước khi spawn thread nào (numpy/soundfile/huggingface_hub): nạp native module lần đầu trong worker từng bị treo trong `LoadLibrary` trên máy này |
 | Threading | main thread chỉ đọc frame + trả lời `ping`/`status`/`stop`; **một** worker sở hữu model và ghi frame audio |
@@ -100,7 +100,7 @@ Kỳ vọng `%TEMP%\t2s_smoke.wav` nghe được ở `48000 Hz` (PCM 16-bit mono
 
 ## 3. Hợp đồng host (stdio protocol)
 
-**Framing.** Mỗi message = **4 byte độ dài little-endian uint32** + **payload UTF-8 JSON**, đúng một message mỗi frame; không newline, không ký tự phân cách. `length == 0` khi đọc = **EOF** ⇒ host `sys.exit(0)` ngay (Chrome đã đóng port). Giới hạn cứng **host → trình duyệt ≤ 1 MB/frame** (tính trên JSON đã encode) ⇒ base64 của 48 kHz/16-bit mono chỉ chứa **~7,5 s** audio, nên cắt câu ở **90 ký tự** và còn chặn cứng theo kích thước (**mỗi `audio_b64` < 800 000 ký tự**). Chiều ngược lại ta tự đặt trần mềm **256 KB/frame** (Chrome cho tới 4 GB). Host **chỉ ghi frame vào `sys.stdout.buffer`**; log ra file (§4).
+**Framing.** Mỗi message = **4 byte độ dài little-endian uint32** + **payload UTF-8 JSON**, đúng một message mỗi frame; không newline, không ký tự phân cách. `length == 0` khi đọc = **EOF** ⇒ host `sys.exit(0)` ngay (Chrome đã đóng port). Giới hạn cứng **host → trình duyệt ≤ 1 MB/frame** (tính trên JSON đã encode) ⇒ base64 của 48 kHz/16-bit mono chỉ chứa **~7,5 s** audio, nên câu dài được cắt **PCM** thành nhiều frame liên tiếp và chặn cứng theo kích thước (**mỗi `audio_b64` < 800 000 ký tự**). Chiều ngược lại ta tự đặt trần mềm **256 KB/frame** (Chrome cho tới 4 GB). Host **chỉ ghi frame vào `sys.stdout.buffer`**; log ra file (§4).
 
 ```json
 { "type": "ping",        "request_id": "b1" }
@@ -124,7 +124,7 @@ Kỳ vọng `%TEMP%\t2s_smoke.wav` nghe được ở `48000 Hz` (PCM 16-bit mono
 
 Mọi response có dạng `{ok, request_id, ...}`; audio trả bằng `audio_b64` **hoặc** `audio_path`; `error` chỉ khi `ok:false`, dạng `{code, message}` (`message` tiếng Việt hiển thị được, `code` để lập trình). Mã lỗi: `BAD_FRAME`, `BAD_REQUEST`, `TOO_LONG`, `MODEL_MISSING`, `VOICES_MISSING`, `LICENSE_REFUSED`, `SYNTH_FAILED`, `TIMEOUT`, `CANCELLED`, `UNKNOWN_TYPE`. (`BUSY` có trong bản thiết kế nhưng **không** dùng: chỉ có một slot và `speak` mới thay `speak` cũ.)
 
-- **Chunking:** extension gửi cả khối (≤ 20.000 ký tự, `content.js`); **host cắt câu** theo đúng quy tắc `lib/text.js` (`/(?<=[.!?…])\s+/` rồi `/(?<=[,;:—–])\s+/`), cắt mềm thêm ở 90 ký tự (và cắt tiếp tại dấu cách nếu base64 của khung vượt 800 000 ký tự). Mỗi câu một frame, `seq` tăng dần, câu cuối `final:true`, sau đó frame `done`.
+- **Chunking:** extension gửi cả khối (≤ 20.000 ký tự, `content.js`); **host cắt câu** theo đúng quy tắc `lib/text.js` (`/(?<=[.!?…])\s+/` rồi `/(?<=[,;:—–])\s+/`) và xuống dòng — **không cắt theo số ký tự**, nên câu dài không dấu câu được tổng hợp trong một lần gọi model. Nếu WAV của một câu vượt 800 000 ký tự base64 thì PCM được chia thành nhiều frame liên tiếp (cùng một lần tổng hợp), không tổng hợp lại. `seq` tăng dần, frame cuối `final:true`, sau đó frame `done`.
 - **Single in-flight:** đúng **một** slot tổng hợp. `speak` mới khi đang bận ⇒ huỷ câu đang chạy (như `stop`) rồi phục vụ request mới. Không hàng đợi, không song song.
 - **Cancel:** `stop` trả `{ok:true}` trong **< 300 ms** (không chờ engine); request đang chạy kết thúc bằng `{ok:false, code:"CANCELLED"}`. Extension gọi ngay `SpeechPlayer.stop()`.
 - **Timeout (đã triển khai):** host chặn **120 s/câu** → `TIMEOUT`, và có **guard 120 s cho lần nạp model** (ghi log rồi `os._exit(1)` để trình duyệt spawn tiến trình sạch). Phía extension: watchdog **35 s** ở `content.js`, được `alive` (5 s/lần) re-arm nên không bắn nhầm trong lúc chờ nạp model.
@@ -177,7 +177,7 @@ def main():
         handle(msg, out)                                  # router: ping/list_voices/status/speak/stop
 ```
 
-- `tts_engine.py`: `load()` lười và khoá bằng `threading.Lock`; `split_sentences(text, max_chars=90) -> [(sentence, tail_pause_ms)]` (giữ dấu câu; phẩy 150 ms, `.!?…` 420 ms, xuống dòng 600 ms); `sentence_frames()` trả WAV 16-bit mono 48 kHz (silence cuối câu đã ghép vào PCM, giới hạn 800 000 ký tự base64/khung); **cache LRU** PCM theo `(voice_id, text)` tối đa 64 câu / 128 MB; đọc `voices.json` với `encoding="utf-8-sig"`; **không** `subprocess`, **không** `os.system`.
+- `tts_engine.py`: `load()` lười và khoá bằng `threading.Lock`; `split_sentences(text) -> [(sentence, tail_pause_ms)]` (chỉ cắt theo dấu câu/xuống dòng, không cắt theo số ký tự; phẩy 150 ms, `.!?…` 420 ms, xuống dòng 600 ms); `sentence_frames()` trả WAV 16-bit mono 48 kHz (silence cuối câu đã ghép vào PCM, giới hạn 800 000 ký tự base64/khung, câu dài chia PCM thành nhiều frame); **cache LRU** PCM theo `(voice_id, text)` tối đa 64 câu / 128 MB; đọc `voices.json` với `encoding="utf-8-sig"`; **không** `subprocess`, **không** `os.system`.
 - `launcher.cmd` — entry point Chrome gọi, **do `install.ps1` sinh ra** tại `%LOCALAPPDATA%\ReadAloudLite\host\launcher.cmd`. Repo **không** commit file này (`host/launcher.cmd` nằm trong `.gitignore`) vì nó chứa đường dẫn tuyệt đối của đúng máy đã cài; mẫu (giá trị trong `<...>` do installer dò được):
 
 ```bat
@@ -376,7 +376,7 @@ install.ps1 làm: dò 3 đường dẫn → copy `host.py`/`tts_engine.py`/`requ
 
 - **Văn bản không rời máy.** Không HTTP, không telemetry, không API key; host chỉ đọc đĩa cục bộ và ghi `%LOCALAPPDATA%`.
 - **Không nối text vào shell**: text chỉ đi trong JSON, truyền như tham số Python; cấm `os.system`, `subprocess(shell=True)`, cấm dựng đường dẫn file từ text người dùng.
-- **Trần kích thước**: `content.js` cắt 20.000 ký tự; host thêm trần **20.000 ký tự/`speak`** (`TOO_LONG`), **90 ký tự/câu**, và **< 800 000 ký tự base64/khung** để trang độc hại không đẩy payload khổng lồ vào RAM.
+- **Trần kích thước**: `content.js` cắt 20.000 ký tự; host thêm trần **20.000 ký tự/`speak`** (`TOO_LONG`) và **< 800 000 ký tự base64/khung** để trang độc hại không đẩy payload khổng lồ vào RAM; câu dài (không cắt theo số ký tự) được chia PCM thành nhiều frame liên tiếp.
 - **Log không chứa nội dung**: chỉ `request_id`, `len(text)`, `voice_id`, thời gian, mã lỗi; không ghi nội dung văn bản hay token/secret.
 - **Model + giọng là bản sao cục bộ của người dùng**: **không** đóng gói lại, không upload, không chia sẻ. Model có cổng `ALLOW_NONCOMMERCIAL` — host chỉ dùng, không vô hiệu hoá.
 - Bề mặt: chạy quyền user, không mở cổng mạng, registry ở `HKCU` nên không ảnh hưởng user khác.

@@ -104,38 +104,48 @@ test('chunkForSpeech: empty and whitespace-only input yield []', () => {
   assert.deepEqual(chunkForSpeech(null), []);
 });
 
-test('chunkForSpeech: respects firstMax/max and is lossless', () => {
-  const text =
-    'This is a fairly long first sentence that should be cut early. ' +
-    'Then a second sentence follows with several words. ' +
-    'Finally a third one.';
+test('chunkForSpeech: keeps whole sentences even when limits are passed, and is lossless', () => {
+  const sentences = [
+    'This is a fairly long first sentence that should be cut early.',
+    'Then a second sentence follows with several words.',
+    'Finally a third one.',
+  ];
+  const text = sentences.join(' ');
   const chunks = chunkForSpeech(text, { firstMax: 40, max: 60 });
 
-  assert.ok(chunks.length > 1, 'expected multiple chunks');
-  assert.ok(chunks[0].length <= 40, `first chunk too long: ${chunks[0].length}`);
-  for (const chunk of chunks.slice(1)) {
-    assert.ok(chunk.length <= 60, `later chunk too long: ${chunk.length}`);
-  }
+  assert.deepEqual(chunks, sentences, 'each sentence stays one whole chunk; character limits must not cut it');
   // Concatenating every chunk must reproduce the original words exactly.
   assert.deepEqual(chunks.flatMap((c) => c.split(/\s+/u)).filter(Boolean), wordsOf(text));
 });
 
-test('chunkForSpeech: splits a single very long sentence', () => {
+test('chunkForSpeech: keeps a single very long sentence as one chunk', () => {
   const longSentence = Array.from({ length: 50 }, () => 'alpha').join(' ');
+  assert.ok(longSentence.length > 200, `expected a long sentence, got ${longSentence.length} chars`);
   const chunks = chunkForSpeech(longSentence, { firstMax: 90, max: 200 });
 
-  assert.ok(chunks.length > 1, 'a long sentence must be split');
-  assert.ok(chunks[0].length <= 90, `first chunk too long: ${chunks[0].length}`);
-  for (const chunk of chunks.slice(1)) assert.ok(chunk.length <= 200);
+  assert.deepEqual(chunks, [longSentence], 'a long sentence must not be split at a character limit');
   assert.deepEqual(chunks.flatMap((c) => c.split(/\s+/u)).filter(Boolean), wordsOf(longSentence));
 });
 
-test('chunkForSpeech: default limits keep the first chunk short', () => {
+test('chunkForSpeech: default limits do not split a long unpunctuated sentence', () => {
   const longSentence = Array.from({ length: 60 }, () => 'word').join(' ');
+  assert.ok(longSentence.length > 90, `expected a long sentence, got ${longSentence.length} chars`);
   const chunks = chunkForSpeech(longSentence);
-  assert.ok(chunks.length > 1);
-  assert.ok(chunks[0].length <= 90, `first chunk too long: ${chunks[0].length}`);
+  assert.deepEqual(chunks, [longSentence], 'the default limits must not split an unpunctuated sentence');
   assert.deepEqual(chunks.flatMap((c) => c.split(/\s+/u)).filter(Boolean), wordsOf(longSentence));
+});
+
+test('chunkForSpeech: long unpunctuated Vietnamese passage stays one whole chunk', () => {
+  const passage =
+    'Xin chào mọi người hôm nay chúng ta sẽ cùng nhau tìm hiểu về một đoạn văn tiếng Việt ' +
+    'rất dài nhưng hoàn toàn không có dấu câu nào được đặt ở giữa các từ cho đến hết câu';
+  const normalized = normalizeText(passage);
+  assert.ok(normalized.length > 90, `passage must exceed 90 chars, got ${normalized.length}`);
+  assert.ok(!/[.!?…,;:—–]/u.test(normalized), 'the passage must contain no punctuation');
+
+  const chunks = chunkForSpeech(passage);
+  assert.equal(chunks.length, 1, `expected one chunk, got ${chunks.length}`);
+  assert.equal(chunks[0], normalized, 'the whole passage must be spoken as a single chunk');
 });
 
 test('wordsOf: removes newlines and collapses whitespace', () => {
@@ -169,16 +179,18 @@ test('chunkForSpeech: Vietnamese punctuation and newlines are lossless and never
   }
 });
 
-test('chunkForSpeech: a long unbroken token is emitted as its own chunk', () => {
+test('chunkForSpeech: a long unbroken token keeps its whole sentence in one chunk', () => {
   const token = 'x'.repeat(250);
   const text = `Ngắn ${token} kết thúc.`;
   const chunks = chunkForSpeech(text);
 
+  assert.deepEqual(chunks, [text], 'the sentence containing a long token stays one whole chunk');
+  assert.equal(chunks.length, 1);
+  assert.ok(chunks[0].includes(token), 'the long token must survive intact');
   assert.deepEqual(
     chunks.flatMap((chunk) => chunk.split(/\s+/u)).filter(Boolean),
     ['Ngắn', token, 'kết', 'thúc.'],
   );
-  assert.ok(chunks.includes(token), 'the token longer than max must be a chunk by itself');
 });
 
 // ---------------------------------------------------------------------------

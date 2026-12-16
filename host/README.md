@@ -104,8 +104,8 @@ every rejected candidate path and why; `-WhatIf` previews without changing anyth
 Framing: **4-byte little-endian uint32 length + UTF-8 JSON**, one message per
 frame; `length == 0` on stdin is EOF and the host exits. Chrome caps
 host → browser frames at 1 MB, so every `audio_b64` is kept **< 800 000
-characters** (a sentence whose WAV would exceed that is split at a space and
-synthesised in halves).
+characters** (a sentence whose WAV would exceed that is sliced into consecutive
+frames at sample boundaries — never re-synthesised in halves).
 
 Requests:
 
@@ -167,8 +167,10 @@ Responses:
 
 `split_sentences(text)` mirrors the extension's old boundaries — after
 `.!?…`, after `,;:—–`, and at newlines — but **keeps the punctuation** so the
-model can use it for intonation, and soft-splits anything longer than **90
-characters** at a space. Each sentence is padded with real silence:
+model can use it for intonation. It never splits at a character count: a long
+sentence without punctuation is synthesised in one call so the prosody stays
+continuous (the old 90-character soft split made the voice stop/restart
+mid-sentence). Each sentence is padded with real silence:
 
 | Boundary | Inserted silence |
 |---|---|
