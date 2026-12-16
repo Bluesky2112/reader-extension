@@ -90,22 +90,39 @@ powershell -ExecutionPolicy Bypass -File .\host\uninstall.ps1
 
 Merge/pull code trong repo **không** tự cập nhật bản đã cài ở
 `%LOCALAPPDATA%\ReadAloudLite\host` (native manifest trỏ vào bản copy đó) và tiến trình
-python đang chạy vẫn giữ `tts_engine.py` cũ trong RAM. Sau khi đổi code `host/`, làm đủ:
+python đang chạy vẫn giữ `tts_engine.py` cũ trong RAM. Chạy **một lệnh** từ thư mục gốc
+repo (không cần admin, idempotent):
 
-1. Chạy lại installer (copy đè host + sinh lại `launcher.cmd`):
-   `powershell -ExecutionPolicy Bypass -File .\host\install.ps1`
-2. Kill host python cũ đang giữ module (hoặc **Reload** extension):
-   ```powershell
-   Get-Process python -ErrorAction SilentlyContinue |
-     Where-Object { $_.Path -like '*\Scripts\python.exe' } | Stop-Process
-   ```
-3. Reload extension trong `edge://extensions` / `chrome://extensions`.
-4. **Reload tab** đang đọc rồi bôi đen đọc lại.
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-host.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-host.ps1 -WhatIf   # xem trước, không đổi gì
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-host.ps1 -NoKill   # không dừng host cũ
+```
 
-Kiểm tra khớp phiên bản:
-`(Get-FileHash "$env:LOCALAPPDATA\ReadAloudLite\host\tts_engine.py").Hash` so với
-`host\tts_engine.py` trong repo. Thiếu bước 1 ⇒ vẫn chạy code cũ; thiếu bước 2 ⇒ host cũ
-còn sống trong RAM tới khi port đóng.
+`scripts\update-host.ps1` làm 3 bước:
+
+1. Đọc `PythonPath` / `ModelDir` / `VoicesFile` từ `host\launcher.cmd` hiện có (tham số
+   `-PythonPath`/`-ModelDir`/`-VoicesFile` thắng; nếu chưa có launcher thì dùng biến môi
+   trường) rồi chạy `host\install.ps1` để copy host mới + sinh lại `launcher.cmd`.
+2. Dừng **đúng** tiến trình python host của ReadAloudLite (lọc command line chứa
+   `ReadAloudLite\host\host.py`); không đụng python lạ. Có thể bỏ qua bằng `-NoKill` rồi
+   **Reload** extension để port đóng và host tự thoát (EOF).
+3. Chạy `host\_smoke.py` (bản đã cài) bằng đúng interpreter/env của launcher và báo kết quả.
+
+Sau đó **Reload** extension trong `edge://extensions` / `chrome://extensions`, rồi
+**Reload tab** đang đọc và đọc lại. Khởi động lại trình duyệt/reboot **không** cần chạy
+script: trình duyệt tự spawn `launcher.cmd` đã cài. Chỉ chạy `update-host.ps1` khi code
+`host/` trong repo thay đổi (hoặc popup báo **Host cũ — cần cập nhật**).
+
+Kiểm tra khớp phiên bản: `(Get-FileHash "$env:LOCALAPPDATA\ReadAloudLite\host\tts_engine.py").Hash`
+so với `host\tts_engine.py` trong repo, hoặc xem popup (hiển thị `host_version`/`host_build`
+và trạng thái model). Host cũ không báo version hoặc version < `MIN_HOST_VERSION` (trong
+`lib/constants.js`) sẽ làm popup hiện cảnh báo và toast một lần khi đọc; việc đọc vẫn tiếp tục.
+
+Thủ công tương đương (nếu không dùng được script): chạy lại
+`powershell -ExecutionPolicy Bypass -File .\host\install.ps1`, dừng python host cũ bằng
+`Get-CimInstance Win32_Process` lọc `CommandLine -like '*ReadAloudLite\host\host.py*'` rồi
+`Stop-Process`, chạy `_smoke.py`, và Reload extension + tab.
 
 ## Kiểm tra nhanh
 

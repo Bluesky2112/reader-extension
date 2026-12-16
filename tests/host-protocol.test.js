@@ -311,6 +311,8 @@ test('real host: ping speaks protocol 1 and list_voices returns the 25 installed
     assert.equal(pong.type, 'pong');
     assert.equal(pong.protocol, 1, 'extension refuses any protocol but 1');
     assert.equal(pong.model, 'vieneu-v3-turbo');
+    assert.equal(pong.host_version, '1.1.0', 'ping must report the host version for the handshake');
+    assert.equal(pong.host_build, '2026-12-16', 'ping must report the host build');
 
     const listing = await host.request({ type: 'list_voices', request_id: 'voices-1' });
     assert.equal(listing.ok, true, JSON.stringify(listing));
@@ -363,6 +365,8 @@ test('real host: warm/status/speak stream sentence frames with audible punctuati
     const loadMs = Date.now() - loading;
     assert.equal(status?.model_loaded, true, `model did not load within 90 s: ${JSON.stringify(status)}`);
     assert.equal(status.sample_rate, 48_000);
+    assert.equal(status.host_version, '1.1.0', 'status must report the host version for the handshake');
+    assert.equal(status.host_build, '2026-12-16', 'status must report the host build');
 
     const speakSent = Date.now();
     host.send({ type: 'speak', request_id: 'speak-1', text, voice_id: 'Adam bựa', speed: 1.0 });

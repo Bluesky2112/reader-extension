@@ -57,6 +57,13 @@ SAMPLE_RATE = 48_000
 DEFAULT_VOICE = "Adam bựa"
 DEFAULT_MODEL = "vieneu-v3-turbo"
 
+# Host build identity reported in the `pong` and `status` frames (TEXT2SPEAK-17).
+# The protocol stays 1: these fields are additive, and an old extension simply
+# ignores them. Keep HOST_VERSION in sync with MIN_HOST_VERSION in
+# lib/constants.js.
+HOST_VERSION = "1.1.0"
+HOST_BUILD = "2026-12-16"
+
 # Hard protocol ceilings (see docs/native-host-packaging.md §3).
 MAX_TEXT = 20_000
 FRAME_SAFE_B64 = 800_000  # 4/3 * 600 kB of WAV: comfortably below Chrome's 1 MB
@@ -699,6 +706,8 @@ class TtsEngine:
             "model_loading": self.loading,
             "voice_id": self.last_voice,
             "last_error": self.last_error,
+            "host_version": HOST_VERSION,
+            "host_build": HOST_BUILD,
         }
 
 

@@ -19,11 +19,13 @@ import {
   CONTEXT_MSG,
   DEFAULT_LANG,
   DEFAULTS,
+  EXPECTED_HOST_VERSION,
   MSG,
   PLAYBACK_MSG,
   TARGET,
   clampRate,
   engineOrDefault,
+  evaluateHostVersion,
   speechOptionsFrom,
   voiceOrDefault,
 } from './lib/constants.js';
@@ -55,6 +57,8 @@ const native = {
   unavailable: false,
   voiceCache: null, // {voices, defaultVoice}
   modelLoaded: false,
+  hostVersion: null,
+  hostBuild: null,
 };
 
 let audioContext = null;
@@ -144,6 +148,34 @@ function applyNativeStatus(result) {
   if (typeof result.modelLoaded === 'boolean') native.modelLoaded = result.modelLoaded;
   if (typeof result.protocol === 'number') native.protocol = result.protocol;
   if (typeof result.lastError === 'string' && result.lastError) native.lastError = result.lastError;
+  if ('hostVersion' in result) {
+    native.hostVersion = typeof result.hostVersion === 'string' ? result.hostVersion : null;
+  }
+  if ('hostBuild' in result) {
+    native.hostBuild = typeof result.hostBuild === 'string' ? result.hostBuild : null;
+  }
+}
+
+/** Mirror of background.js's host version handshake fields (TEXT2SPEAK-17). */
+function hostVersionFields() {
+  const version = evaluateHostVersion(native.hostVersion, EXPECTED_HOST_VERSION);
+  const known = Boolean(native.hostVersion) || native.protocol !== null;
+  return {
+    hostVersion: version.hostVersion || null,
+    hostBuild: native.hostBuild || null,
+    expectedHostVersion: version.expectedVersion,
+    hostVersionStatus: known ? version.status : 'unknown',
+    hostOutdated: known ? version.outdated : false,
+  };
+}
+
+function rememberHostVersion(message) {
+  if (message && typeof message.host_version === 'string' && message.host_version.trim()) {
+    native.hostVersion = message.host_version.trim();
+  }
+  if (message && typeof message.host_build === 'string' && message.host_build.trim()) {
+    native.hostBuild = message.host_build.trim();
+  }
 }
 
 /**
@@ -174,6 +206,7 @@ function onHostMessage(message) {
   if (!message || typeof message !== 'object') return;
 
   if (message.type === 'pong') {
+    rememberHostVersion(message);
     if (message.protocol !== PROTOCOL) {
       native.lastError = `Host giao thức ${message.protocol}, extension cần ${PROTOCOL}`;
       emit('engine', {
@@ -204,6 +237,7 @@ function onHostMessage(message) {
   }
 
   if (typeof message.model_loaded === 'boolean') {
+    rememberHostVersion(message);
     native.modelLoaded = message.model_loaded;
     if (native.modelLoaded) native.state = 'ready';
     else if (message.model_loading) native.state = 'warming';
@@ -867,6 +901,8 @@ async function handleSpeak(message) {
     sendToBackground({
       type: MSG.NATIVE_SPEAK,
       request_id: active.id,
+      // Lets the worker toast "Host cũ — cần cập nhật" in the reading tab once.
+      tabId: active.tabId,
       text,
       voice_id: voiceId,
       speed: rate,
@@ -971,6 +1007,7 @@ async function handleStatus(message) {
           modelLoaded: native.modelLoaded,
           voices: native.voiceCache?.voices.length ?? 0,
           lastError: native.lastError,
+          ...hostVersionFields(),
         }
       : null,
     native: {
@@ -979,6 +1016,7 @@ async function handleStatus(message) {
       modelLoaded: native.modelLoaded,
       defaultVoice: native.voiceCache?.defaultVoice || null,
       voices: native.voiceCache?.voices.length || 0,
+      ...hostVersionFields(),
     },
     active: state.active
       ? {

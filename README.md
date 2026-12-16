@@ -353,20 +353,31 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
 
 Merge repo **không** tự cập nhật bản host đã cài trong `%LOCALAPPDATA%\ReadAloudLite\host`
 (native manifest trỏ vào bản copy đó), và tiến trình python đang chạy còn giữ
-`tts_engine.py` cũ trong RAM. Khi code `host/` thay đổi, làm đủ 4 bước:
+`tts_engine.py` cũ trong RAM. Khi code `host/` thay đổi, chạy **một lệnh** từ thư mục gốc
+repo (idempotent, không cần admin):
 
-1. Chạy lại installer từ thư mục gốc repo:
-   `powershell -ExecutionPolicy Bypass -File .\host\install.ps1`
-2. Kill host python cũ đang giữ module (hoặc **Reload** extension):
-   ```powershell
-   Get-Process python -ErrorAction SilentlyContinue |
-     Where-Object { $_.Path -like '*\Scripts\python.exe' } | Stop-Process
-   ```
-3. **Reload** extension trong `edge://extensions` / `chrome://extensions`.
-4. **Reload tab** đang đọc rồi bôi đen đọc lại.
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-host.ps1
+```
 
-Kiểm tra đã đúng bản: so `(Get-FileHash "$env:LOCALAPPDATA\ReadAloudLite\host\tts_engine.py").Hash`
-với `host\tts_engine.py` trong repo.
+Script đọc cấu hình Python/model/voices từ `host\launcher.cmd` hiện có (hoặc tham số
+`-PythonPath`/`-ModelDir`/`-VoicesFile` / biến môi trường `READALOUD_*`), chạy
+`host\install.ps1` (copy host mới + sinh lại `launcher.cmd`), dừng đúng tiến trình host
+python có command line `ReadAloudLite\host\host.py`, rồi chạy `host\_smoke.py` để xác nhận
+host mới tổng hợp được tiếng. Hỗ trợ `-WhatIf` (xem trước, không đổi gì) và `-NoKill`
+(không dừng host cũ). Sau đó **Reload** extension trong `edge://extensions` /
+`chrome://extensions` và **Reload tab** đang đọc.
+
+Khởi động lại trình duyệt hoặc reboot **không** cần chạy script: trình duyệt tự spawn
+`launcher.cmd` đã cài (host cũng tự thoát khi port đóng/EOF). Chỉ chạy `update-host.ps1`
+khi code `host/` trong repo đổi (hoặc popup báo **Host cũ — cần cập nhật**; host báo
+`host_version`/`host_build` trong frame `pong`/`status`, extension so với
+`MIN_HOST_VERSION` trong `lib/constants.js` và cảnh báo nếu thiếu version hoặc cũ hơn,
+không chặn đọc).
+
+Kiểm tra đã đúng bản: popup hiển thị phiên bản host + trạng thái model, hoặc so
+`(Get-FileHash "$env:LOCALAPPDATA\ReadAloudLite\host\tts_engine.py").Hash` với
+`host\tts_engine.py` trong repo.
 
 Gỡ: `powershell -ExecutionPolicy Bypass -File .\host\uninstall.ps1` — đọc cảnh báo về
 venv/model nằm trong `%LOCALAPPDATA%\ReadAloudLite` (bị xoá cùng thư mục cài host) ở
@@ -386,6 +397,8 @@ host/host.py            Vòng stdio native host: 4-byte LE + UTF-8 JSON, worker 
 host/tts_engine.py      Nạp lười VieNeu, 25 giọng, chia câu, PCM 16-bit mono 48 kHz, cache.
 host/install.ps1        Cài host, ghi registry HKCU (idempotent, không cần admin).
 host/uninstall.ps1      Gỡ host: xoá registry HKCU + thư mục cài đặt.
+scripts/update-host.ps1 Cập nhật host một lệnh: install lại + dừng đúng host cũ + chạy `_smoke.py`.
+docs/native-host.md     Hướng dẫn cài/cập nhật nhanh native host.
 docs/setup.md          Hướng dẫn cài đặt từ số 0: native host, load unpacked, kiểm tra, xử lý sự cố.
 docs/why-vieneu.md      Vì sao chọn kiến trúc này (tiếng Việt, kèm số đo).
 tests/                  Unit + tích hợp host thật (`host-protocol.test.js`) + E2E Edge (`e2e/`).
