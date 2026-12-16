@@ -47,9 +47,9 @@ trình duyệt; native messaging là cách duy nhất mà **không** mở cổng
 2. **Model chỉ nạp một lần cho mỗi tiến trình host.** `warm` trả lời **0 ms** và
    việc nạp chạy trong worker thread, nên `ping`/`status`/`stop` vẫn trả lời
    trong lúc nạp.
-3. **Stream theo câu.** Host cắt câu (~90 ký tự), tổng hợp câu 1 và gửi frame
-   ngay; 4 câu còn lại được tổng hợp trong lúc đang phát câu 1 (đo được
-   0,4–0,9 s/câu). Người dùng không phải chờ cả đoạn.
+3. **Stream theo câu.** Host cắt câu tại dấu câu/xuống dòng (không cắt theo số
+   ký tự), tổng hợp câu 1 và gửi frame ngay; 4 câu còn lại được tổng hợp trong
+   lúc đang phát câu 1 (đo được 0,4–0,9 s/câu). Người dùng không phải chờ cả đoạn.
 4. **Frame đầu phát ngay** khi tới, không đợi đủ bài; `SpeechPlayer` xếp hàng
    gapless phía sau.
 5. **Cache LRU** (64 câu / 128 MB, khoá `(voice, text)`): đọc lại cùng đoạn chỉ
@@ -115,8 +115,8 @@ dùng báo ban đầu.
 - **Không shell.** Không `subprocess`, không `os.system`; text chỉ là tham số
   Python trong JSON.
 - **Trần kích thước**: 20 000 ký tự ở `content.js` (cắt và báo cho user), 20 000 ký tự/`speak`
-  (`TOO_LONG`) và 90 ký tự/câu ở host; mỗi frame < 800 000 ký tự base64 để không
-  vượt giới hạn 1 MB của Chrome.
+  (`TOO_LONG`) ở host; mỗi frame < 800 000 ký tự base64 để không vượt giới hạn
+  1 MB của Chrome (câu dài chia PCM thành nhiều frame, không cắt giữa câu).
 - **Cấp phép**: model có cổng `ALLOW_NONCOMMERCIAL`; host chỉ dùng, không vô hiệu
   hoá (đặt `ALLOW_NONCOMMERCIAL=0` ⇒ `LICENSE_REFUSED`, không có nút bypass).
 - **Registry ở `HKCU`**: cài/gỡ không cần admin, không ảnh hưởng user khác.

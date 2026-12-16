@@ -17,9 +17,15 @@ Design rules enforced here:
 * **Punctuation is preserved** in the text handed to the model, and each
   sentence is padded with real silence (comma/semicolon/dash 150 ms, ``.!?…``
   420 ms, newline 600 ms) so the pause is audible across frame boundaries.
-* **Frames must fit Chrome.** A host -> browser frame is capped at 1 MB, so any
-  WAV whose base64 exceeds ``FRAME_SAFE_B64`` is split at a word boundary and
-  re-synthesised in halves.
+  Chunking only happens at real punctuation/newlines, never at a character
+  count: a long unpunctuated sentence is synthesised in one model call so its
+  prosody stays continuous (splitting it at 90 chars made the voice stop and
+  restart mid-sentence even though the text had no ``.`` or ``,``).
+* **Frames must fit Chrome.** A host -> browser frame is capped at 1 MB, so a
+  sentence whose WAV would exceed ``FRAME_SAFE_B64`` is split at a **sample**
+  boundary into several WAV frames carrying consecutive slices of the same
+  synthesised audio - never re-synthesised in halves (which also broke the
+  sentence into two separate utterances).
 * **Never** ``subprocess``/``os.system``: the model runs in-process.
 """
 
@@ -42,8 +48,14 @@ DEFAULT_MODEL = "vieneu-v3-turbo"
 
 # Hard protocol ceilings (see docs/native-host-packaging.md §3).
 MAX_TEXT = 20_000
-MAX_SENTENCE = 90
 FRAME_SAFE_B64 = 800_000  # 4/3 * 600 kB of WAV: comfortably below Chrome's 1 MB
+# Largest WAV we put in one frame (raw bytes), leaving room for the soundfile
+# header and JSON metadata; 598 kB raw -> < 798 000 base64 chars.
+_MAX_FRAME_WAV_BYTES = 598_000
+_WAV_HEADER_ALLOWANCE = 256
+# PCM16 mono: one sample is two bytes. A long sentence is sliced into frames of
+# this many samples (consecutive audio, no re-synthesis).
+_MAX_FRAME_SAMPLES = (_MAX_FRAME_WAV_BYTES - _WAV_HEADER_ALLOWANCE) // 2
 
 # Tail silence per punctuation class, in milliseconds.
 PAUSE_COMMA = 150
@@ -170,40 +182,16 @@ def _pause_for(text: str, match: re.Match) -> int:
     return 0
 
 
-def _soft_split(segment: str, pause: int, max_chars: int) -> list[tuple[str, int]]:
-    """Split an over-long segment at spaces (never inside a word)."""
-    if len(segment) <= max_chars:
-        return [(segment, pause)]
-
-    pieces: list[tuple[str, int]] = []
-    remaining = segment
-    while len(remaining) > max_chars:
-        cut = remaining.rfind(" ", 0, max_chars + 1)
-        if cut <= 0:
-            # No space inside the window: prefer the next space, else give up and
-            # keep the (single, huge) word intact rather than mangling it.
-            cut = remaining.find(" ", max_chars)
-            if cut <= 0:
-                break
-        piece = remaining[:cut].strip()
-        if not piece:
-            break
-        pieces.append((piece, PAUSE_COMMA if piece[-1] in CLOSE_PUNCT else 0))
-        remaining = remaining[cut:].strip()
-
-    if remaining:
-        pieces.append((remaining, pause))
-    return pieces or [(segment, pause)]
-
-
-def split_sentences(text: str, max_chars: int = MAX_SENTENCE) -> list[tuple[str, int]]:
+def split_sentences(text: str) -> list[tuple[str, int]]:
     """Split a passage into ``(sentence, tail_pause_ms)`` pairs.
 
-    Boundaries are identical to the extension's old chunker (after ``.!?…``,
-    after ``,;:—–``, and at newlines) but the punctuation stays inside the
-    emitted text, so the model can still use it for intonation. Long sentences
-    are soft-split at spaces to keep each frame small; the punctuation of the
-    final piece carries the full pause.
+    Boundaries are real punctuation only: after ``.!?…``, after ``,;:—–``, and
+    at newlines. The punctuation stays inside the emitted text so the model can
+    still use it for intonation. A long sentence with no punctuation is kept
+    whole - splitting it at a character limit (formerly 90 chars) made the
+    model restart mid-sentence with no audible justification. The transport
+    frame size limit is handled in :meth:`TtsEngine.sentence_frames` by slicing
+    the generated PCM, not the text.
     """
     normalized = normalize_text(text)
     if not normalized:
@@ -219,11 +207,7 @@ def split_sentences(text: str, max_chars: int = MAX_SENTENCE) -> list[tuple[str,
     tail = normalized[start:].strip()
     if tail:
         segments.append((tail, 0))
-
-    result: list[tuple[str, int]] = []
-    for segment, pause in segments:
-        result.extend(_soft_split(segment, pause, max_chars))
-    return result
+    return segments
 
 
 def tail_pause_ms(text: str) -> int:
@@ -493,11 +477,19 @@ class TtsEngine:
 
         tts = self.load()
         started = time.time()
+        # The model's default max_new_frames (300 = 24 s) would truncate a long
+        # unpunctuated sentence, and max_chars=len(text) could still split it
+        # internally after text normalisation expands numbers/abbreviations.
+        # Scale both with the text; the library still binds max_new_frames by
+        # its own per-phoneme expectation cap.
+        max_chars = max(1, len(text) * 4 + 64)
+        max_new_frames = max(300, len(text) * 16 + 300)
         with self._infer_lock:
             audio = tts.infer(
                 text,
                 voice=voice_id,
-                max_chars=max(1, len(text)),
+                max_chars=max_chars,
+                max_new_frames=max_new_frames,
                 apply_watermark=False,
             )
         try:
@@ -514,19 +506,27 @@ class TtsEngine:
         )
         return pcm
 
-    def wav_bytes(self, text: str, voice_id: str, pause_ms: int = 0) -> bytes:
-        """WAV (PCM 16-bit mono 48 kHz) for `text`, padded with `pause_ms` of silence."""
-        import numpy as np
+    @staticmethod
+    def _encode_wav(pcm) -> bytes:
+        import io
         import soundfile as sf
-
-        pcm = self._pcm(text, voice_id)
-        if pause_ms > 0:
-            silence = np.zeros(int(SAMPLE_RATE * pause_ms / 1000), dtype=pcm.dtype)
-            pcm = np.concatenate([pcm, silence])
 
         buffer = io.BytesIO()
         sf.write(buffer, pcm, SAMPLE_RATE, format="WAV", subtype="PCM_16")
         return buffer.getvalue()
+
+    def _pcm_with_pause(self, text: str, voice_id: str, pause_ms: int = 0):
+        pcm = self._pcm(text, voice_id)
+        if pause_ms > 0:
+            import numpy as np
+
+            silence = np.zeros(int(SAMPLE_RATE * pause_ms / 1000), dtype=pcm.dtype)
+            pcm = np.concatenate([pcm, silence])
+        return pcm
+
+    def wav_bytes(self, text: str, voice_id: str, pause_ms: int = 0) -> bytes:
+        """WAV (PCM 16-bit mono 48 kHz) for `text`, padded with `pause_ms` of silence."""
+        return self._encode_wav(self._pcm_with_pause(text, voice_id, pause_ms))
 
     def frames(self, text: str, voice_id: str):
         """Yield WAV frames for a whole request, one per sentence (size-guarded)."""
@@ -534,23 +534,28 @@ class TtsEngine:
             yield from self.sentence_frames(sentence, pause, voice_id)
 
     def sentence_frames(self, sentence: str, pause: int, voice_id: str):
-        wav = self.wav_bytes(sentence, voice_id, pause)
-        if b64_len(wav) <= FRAME_SAFE_B64:
-            yield wav
-            return
+        """Yield WAV frames for one whole sentence.
 
-        cut = sentence.rfind(" ", 0, len(sentence) // 2 + 1)
-        if cut <= 0:
-            cut = sentence.find(" ", len(sentence) // 2)
-        if cut <= 0:
-            # A single unbroken word: nothing to split inside a word boundary.
-            _log(f"frame too large and unsplittable chars={len(sentence)} bytes={len(wav)}")
-            yield wav
+        The sentence is synthesised once (continuous prosody) and its PCM is
+        sliced into transport frames that fit the protocol cap. The tail pause
+        is appended to the last slice. Slices are consecutive samples of the
+        same audio - never separate synthesis calls.
+        """
+        pcm = self._pcm_with_pause(sentence, voice_id, pause)
+        total = len(pcm)
+        if total == 0:
             return
-
-        _log(f"frame split chars={len(sentence)} bytes={len(wav)}")
-        yield from self.sentence_frames(sentence[:cut].strip(), 0, voice_id)
-        yield from self.sentence_frames(sentence[cut:].strip(), pause, voice_id)
+        step = max(1, _MAX_FRAME_SAMPLES)
+        if total <= step:
+            yield self._encode_wav(pcm)
+            return
+        # Split into balanced slices so the last frame carries the tail pause
+        # and no frame is needlessly tiny.
+        count = (total + step - 1) // step
+        chunk = (total + count - 1) // count
+        _log(f"frame split chars={len(sentence)} frames={count} pcm_bytes={total * 2}")
+        for start in range(0, total, chunk):
+            yield self._encode_wav(pcm[start : start + chunk])
 
     def note_error(self, message: str | None) -> None:
         """Record the last load/synthesis error for `status` (never the text)."""

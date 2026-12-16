@@ -29,10 +29,11 @@ content.js  →  background.js  →  offscreen.js (AudioContext + hàng đợi)
   (bật/tắt trong popup), hoặc warm khi người dùng bôi đen văn bản. Host import sẵn
   `numpy`/`soundfile` trên **main thread** lúc khởi động (~0,1 s) để tránh việc nạp
   native module lần đầu bên trong worker thread.
-- Host tự cắt câu (**~90 ký tự**), giữ nguyên dấu câu và chèn khoảng lặng thật vào
+- Host tự cắt câu tại dấu câu/xuống dòng (không cắt theo số ký tự, nên câu dài
+  không dấu vẫn đọc liền mạch), giữ nguyên dấu câu và chèn khoảng lặng thật vào
   PCM: phẩy/mệnh đề 150 ms, kết câu 420 ms, hết đoạn 600 ms. Mỗi khung audio giữ
-  dưới **800 000 ký tự base64** (Chrome giới hạn 1 MB/khung); câu quá dài được cắt
-  thêm ở dấu cách rồi tổng hợp từng nửa.
+  dưới **800 000 ký tự base64** (Chrome giới hạn 1 MB/khung); câu quá dài được
+  chia PCM thành nhiều khung liên tiếp (không tổng hợp lại).
 - Guard phía host: **120 s cho lần nạp model** (tự thoát để trình duyệt spawn tiến
   trình mới) và **120 s/câu** khi tổng hợp (`TIMEOUT`).
 - Không có host / host lỗi ⇒ extension đọc bằng giọng hệ điều hành và báo lý do
