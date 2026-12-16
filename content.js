@@ -46,6 +46,13 @@
   const WARM_THROTTLE_MS = 3000;
   let lastWarmAt = 0;
 
+  // Context-menu enablement: report selection presence to the background.
+  // Literal message type 'tts/selection' matches CONTEXT_MSG.SELECTION in
+  // lib/constants.js (content scripts cannot import ES modules).
+  let lastReportedSelection = null;
+  let selectionReportTimer = 0;
+  const SELECTION_REPORT_MS = 150;
+
   const listeners = [];
   function listen(target, type, handler, options) {
     target.addEventListener(type, handler, options);
@@ -110,6 +117,47 @@
     const lastSpace = cut.lastIndexOf(' ');
     return (lastSpace > 0 ? cut.slice(0, lastSpace) : cut).trim();
   };
+
+  // Normalise text that did not come from window.getSelection(): clipboard
+  // text, or a context-menu selection snapshot sent by the background. Same
+  // punctuation/newline rules and the same 20 000-character cut as selectedText.
+  const normaliseRawText = (text) => {
+    const raw = String(text ?? '')
+      .replace(/\u00a0/g, ' ')
+      .replace(/\r\n?/g, '\n')
+      .replace(/[ \t]+/g, ' ')
+      .replace(/ ?\n[ \t]*(?:\n[ \t]*)+/g, '\n')
+      .replace(/^[\s]+|[\s]+$/g, '');
+    lastSelectionTruncated = raw.length > MAX_TEXT_LENGTH;
+    if (!lastSelectionTruncated) return raw;
+
+    const cut = raw.slice(0, MAX_TEXT_LENGTH);
+    const lastSpace = cut.lastIndexOf(' ');
+    return (lastSpace > 0 ? cut.slice(0, lastSpace) : cut).trim();
+  };
+
+  function selectionPresence() {
+    const selection = window.getSelection?.();
+    if (!selection || selection.isCollapsed) return false;
+    return String(selection).trim().length > 0;
+  }
+
+  function reportSelectionState() {
+    const hasSelection = selectionPresence();
+    if (hasSelection === lastReportedSelection) return;
+    lastReportedSelection = hasSelection;
+    chrome.runtime
+      .sendMessage({ target: 'background', type: 'tts/selection', hasSelection })
+      .catch(() => {});
+  }
+
+  function scheduleSelectionReport() {
+    if (selectionReportTimer) return;
+    selectionReportTimer = setTimeout(() => {
+      selectionReportTimer = 0;
+      reportSelectionState();
+    }, SELECTION_REPORT_MS);
+  }
 
   // ---------------------------------------------------------------------------
   // Floating buttons
@@ -373,6 +421,7 @@
     if (isOwnElement(event.target)) return;
 
     const text = selectedText();
+    reportSelectionState();
     if (!text) {
       dismissReadButton();
       return;
@@ -387,6 +436,7 @@
   // Keyboard selections (Shift+arrows, Ctrl+A) never fire `mouseup`.
   function onKeyUp(event) {
     if (isOwnElement(event.target)) return;
+    reportSelectionState();
     // Cheap O(1) guard against running the whitespace normaliser on every key.
     if (window.getSelection?.()?.isCollapsed !== false) return;
     if (!selectedText()) return;
@@ -404,15 +454,58 @@
   }
 
   const onScroll = () => dismissReadButton();
+  const onSelectionChange = () => scheduleSelectionReport();
 
   listen(document, 'mouseup', onMouseUp, true);
   listen(document, 'keyup', onKeyUp, true);
   listen(document, 'mousedown', onMouseDown, true);
   listen(document, 'keydown', onKeyDown, true);
+  listen(document, 'selectionchange', onSelectionChange);
   listen(window, 'scroll', onScroll, { passive: true });
+
+  // Commands from the background (context menu / global shortcuts). Read
+  // actions call startReading(), the same MSG.SPEAK pipeline as the floating
+  // button; pause/resume/stop are kept as local actions for completeness.
+  function handleCommand(message) {
+    const action = message.action;
+    if (action === 'read-selection') {
+      const text = selectedText() || normaliseRawText(message.text);
+      if (!text) {
+        showToast('Chưa có đoạn văn bản nào được chọn.', 4000);
+        return;
+      }
+      startReading(text);
+      return;
+    }
+    if (action === 'read-text' || action === 'read-clipboard') {
+      const text = normaliseRawText(message.text);
+      if (!text) {
+        showToast('Clipboard trống - hãy sao chép văn bản trước khi đọc.', 4000);
+        return;
+      }
+      startReading(text);
+      return;
+    }
+    if (action === 'toggle-pause') {
+      togglePause();
+      return;
+    }
+    if (action === 'stop') {
+      stopReading();
+    }
+  }
 
   const onRuntimeMessage = (message) => {
     if (!message || message.target !== 'ui') return;
+
+    if (message.type === 'toast') {
+      showToast(message.message || '', Number(message.duration) || 4000);
+      return;
+    }
+    if (message.type === 'command') {
+      handleCommand(message);
+      return;
+    }
 
     // A paused read is not waiting on the engine: no watchdog while paused.
     if (message.type === 'playback') {
@@ -491,6 +584,11 @@
     }
     clearWatchdog();
     stopRepinLoop();
+    if (selectionReportTimer) {
+      clearTimeout(selectionReportTimer);
+      selectionReportTimer = 0;
+    }
+    lastReportedSelection = null;
     dismissToast();
     dismissReadButton();
     hideControls();

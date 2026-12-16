@@ -18,9 +18,12 @@
 // lifetime; it is not a lease on the worker and must not own the host.
 
 import {
+  COMMANDS,
+  CONTEXT_MSG,
   DEFAULTS,
   DEFAULT_VOICE_ID,
   ENGINES,
+  MENU_IDS,
   MSG,
   PLAYBACK_MSG,
   TARGET,
@@ -57,6 +60,25 @@ const LEGACY_VOICE_IDS = new Set(['vi_VN-vais1000-medium', 'vi_VN-vais1000', 'pi
 // cannot read `chrome.storage` itself. The service worker is the settings owner
 // and attaches a snapshot to every message that needs one.
 const NEEDS_SETTINGS = new Set([MSG.SPEAK, MSG.WARM, PLAYBACK_MSG.UPDATE]);
+
+// The four right-click items. "Đọc đoạn đang chọn" is enabled only when the
+// focused tab reports a selection; pause/resume and stop are enabled while a
+// read is active (see syncContextMenuState). Users can rebind the global
+// shortcuts in chrome://extensions/shortcuts - the ids match manifest.commands.
+const CONTEXT_MENUS = [
+  { id: MENU_IDS.READ_SELECTION, title: 'Đọc đoạn đang chọn' },
+  { id: MENU_IDS.READ_CLIPBOARD, title: 'Đọc từ clipboard' },
+  { id: MENU_IDS.TOGGLE_PAUSE, title: 'Tạm dừng/Tiếp tục' },
+  { id: MENU_IDS.STOP, title: 'Dừng đọc' },
+];
+
+// Mirror of the offscreen playback state, updated from relayed events. It is
+// what the context menu enable/disable rules and the toggle shortcut read; the
+// offscreen document stays the source of truth when a command runs (see
+// queryPlaybackSnapshot).
+const playbackState = { active: false, state: 'idle', tabId: null };
+const selectionByTab = new Map();
+let focusedTabId = null;
 
 // Messages that belong to the native transport. They are answered here and are
 // never forwarded to the offscreen document.
@@ -445,8 +467,8 @@ async function ensureOffscreen() {
   creating = chrome.offscreen
     .createDocument({
       url: OFFSCREEN_PATH,
-      reasons: ['AUDIO_PLAYBACK'],
-      justification: 'Đọc văn bản thành tiếng bằng âm thanh của extension.',
+      reasons: ['AUDIO_PLAYBACK', 'CLIPBOARD'],
+      justification: 'Đọc văn bản thành tiếng bằng âm thanh của extension và đọc clipboard khi người dùng yêu cầu.',
     })
     .catch((error) => {
       // A parallel create can race with this one; that is harmless.
@@ -498,6 +520,7 @@ async function forwardToEngine(message, tabId) {
 
 function relayEvent(event) {
   if (!event || typeof event !== 'object') return;
+  trackPlaybackEvent(event);
   const { tabId, ...payload } = event;
   const outgoing = { target: TARGET.UI, ...payload };
 
@@ -667,6 +690,307 @@ async function handleStatus() {
 }
 
 // ---------------------------------------------------------------------------
+// Context menu, global shortcuts and clipboard reading
+// ---------------------------------------------------------------------------
+
+function trackPlaybackEvent(event) {
+  if (event.type === 'playback') {
+    if (event.state === 'playing' || event.state === 'paused') {
+      playbackState.active = true;
+      playbackState.state = event.state;
+      playbackState.tabId = event.tabId ?? playbackState.tabId;
+      syncContextMenuState();
+    } else if (event.state === 'idle') {
+      resetPlaybackState();
+    }
+    return;
+  }
+  if (event.type === 'stopped' || event.type === 'ended' || event.type === 'error') {
+    if (playbackState.active) resetPlaybackState();
+  }
+}
+
+function resetPlaybackState() {
+  playbackState.active = false;
+  playbackState.state = 'idle';
+  playbackState.tabId = null;
+  syncContextMenuState();
+}
+
+function currentSelectionState() {
+  if (focusedTabId != null) return selectionByTab.get(focusedTabId) === true;
+  for (const selected of selectionByTab.values()) if (selected) return true;
+  return false;
+}
+
+function contextMenuEnabledState() {
+  const reading = playbackState.active;
+  return {
+    [MENU_IDS.READ_SELECTION]: currentSelectionState(),
+    [MENU_IDS.READ_CLIPBOARD]: true,
+    [MENU_IDS.TOGGLE_PAUSE]: reading,
+    [MENU_IDS.STOP]: reading,
+  };
+}
+
+function updateMenuItem(id, enabled) {
+  try {
+    const result = chrome.contextMenus.update(id, { enabled });
+    if (result && typeof result.catch === 'function') result.catch(() => {});
+  } catch {
+    // The menu item has not been created yet (fresh worker before boot()).
+  }
+}
+
+function syncContextMenuState() {
+  const states = contextMenuEnabledState();
+  for (const item of CONTEXT_MENUS) {
+    updateMenuItem(item.id, states[item.id] !== false);
+  }
+}
+
+/**
+ * Create the four right-click items. Called from boot() (onInstalled/onStartup):
+ * removeAll first makes a reload idempotent and avoids duplicate-id errors.
+ */
+export function setupContextMenus() {
+  let created = false;
+  const create = () => {
+    if (created) return;
+    created = true;
+    for (const item of CONTEXT_MENUS) {
+      try {
+        chrome.contextMenus.create({
+          id: item.id,
+          title: item.title,
+          contexts: ['all'],
+        });
+      } catch (error) {
+        console.warn('[tts] could not create context menu item', item.id, error);
+      }
+    }
+    syncContextMenuState();
+  };
+
+  try {
+    const result = chrome.contextMenus.removeAll(() => create());
+    if (result && typeof result.then === 'function') result.then(create, create);
+  } catch {
+    create();
+  }
+}
+
+async function sendToTab(tabId, message) {
+  if (typeof tabId !== 'number' || tabId < 0) return false;
+  try {
+    await chrome.tabs.sendMessage(tabId, message);
+    return true;
+  } catch {
+    // No content script in that tab (chrome:// page, closed tab, ...).
+    return false;
+  }
+}
+
+async function showTabToast(tabId, message, duration = 4000) {
+  if (typeof tabId !== 'number' || !message) return false;
+  return sendToTab(tabId, { target: TARGET.UI, type: 'toast', message, duration });
+}
+
+async function resolveTab(tab) {
+  if (tab && typeof tab.id === 'number') return tab;
+  try {
+    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    return tabs?.[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Read the clipboard through the offscreen document (navigator.clipboard / paste). */
+export async function readClipboardText() {
+  try {
+    const response = await forwardToEngine({ type: CONTEXT_MSG.READ_CLIPBOARD }, null);
+    if (!response || response.ok === false) {
+      return {
+        ok: false,
+        code: response?.code || 'CLIPBOARD_BLOCKED',
+        error: response?.error || 'Trình duyệt không cho đọc clipboard.',
+      };
+    }
+    return { ok: true, text: typeof response.text === 'string' ? response.text : '' };
+  } catch (error) {
+    return { ok: false, code: 'CLIPBOARD_BLOCKED', error: String(error?.message || error) };
+  }
+}
+
+/**
+ * Read the clipboard and hand the text to the tab's content script, which runs
+ * it through the same startReading() -> MSG.SPEAK pipeline as the floating
+ * button. Empty/blocked clipboards surface a toast in the page.
+ */
+export async function readClipboardAndSpeak(tabId, targetTab) {
+  let id = tabId;
+  if (typeof id !== 'number' && targetTab && typeof targetTab.id === 'number') id = targetTab.id;
+  if (typeof id !== 'number') {
+    const resolved = await resolveTab(null);
+    id = resolved?.id;
+  }
+
+  const result = await readClipboardText();
+  if (!result.ok) {
+    await showTabToast(
+      id,
+      'Không đọc được clipboard: trình duyệt đang chặn hoặc chưa cấp quyền đọc clipboard.',
+      5000,
+    );
+    return { ok: false, code: 'CLIPBOARD_BLOCKED' };
+  }
+
+  const text = result.text.trim();
+  if (!text) {
+    await showTabToast(id, 'Clipboard trống - hãy sao chép văn bản trước khi đọc.', 5000);
+    return { ok: false, code: 'CLIPBOARD_EMPTY' };
+  }
+
+  const delivered = await sendToTab(id, {
+    target: TARGET.UI,
+    type: 'command',
+    action: 'read-text',
+    text: result.text,
+  });
+  return { ok: delivered, delivered };
+}
+
+async function queryPlaybackSnapshot() {
+  const canCheck = typeof chrome.runtime.getContexts === 'function';
+  if (canCheck && !(await hasOffscreenDocument())) {
+    resetPlaybackState();
+    return { ...playbackState };
+  }
+  if (!canCheck) return { ...playbackState };
+
+  try {
+    const response = await chrome.runtime.sendMessage({
+      target: TARGET.OFFSCREEN,
+      type: MSG.STATUS,
+      native: nativeStatusPayload(),
+    });
+    if (response && response.ok !== false) {
+      const active = response.active;
+      playbackState.active = Boolean(active);
+      playbackState.state = active ? (active.state === 'paused' ? 'paused' : 'playing') : 'idle';
+      playbackState.tabId = active?.tabId ?? null;
+      syncContextMenuState();
+    }
+  } catch {
+    // The document went away between the check and the send: keep the snapshot.
+  }
+  return { ...playbackState };
+}
+
+export async function togglePlaybackAction() {
+  const snapshot = await queryPlaybackSnapshot();
+  if (!snapshot.active) return { ok: true, noop: true };
+
+  const type = snapshot.state === 'paused' ? PLAYBACK_MSG.RESUME : PLAYBACK_MSG.PAUSE;
+  try {
+    const response = await chrome.runtime.sendMessage({ target: TARGET.OFFSCREEN, type });
+    if (response && response.ok !== false && (response.state === 'paused' || response.state === 'playing')) {
+      playbackState.active = true;
+      playbackState.state = response.state;
+      syncContextMenuState();
+    }
+    return response ?? { ok: true };
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) };
+  }
+}
+
+export async function stopPlaybackAction() {
+  const canCheck = typeof chrome.runtime.getContexts === 'function';
+  if (canCheck && !(await hasOffscreenDocument())) {
+    resetPlaybackState();
+    return { ok: true, noop: true };
+  }
+  try {
+    const response = await chrome.runtime.sendMessage({ target: TARGET.OFFSCREEN, type: MSG.STOP });
+    resetPlaybackState();
+    return response ?? { ok: true };
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) };
+  }
+}
+
+export async function handleContextMenuClick(info, tab) {
+  const id = info?.menuItemId;
+  const tabId = tab?.id;
+
+  if (id === MENU_IDS.READ_SELECTION) {
+    const selection = typeof info?.selectionText === 'string' ? info.selectionText : '';
+    if (!selection.trim()) {
+      await showTabToast(tabId, 'Chưa có đoạn văn bản nào được chọn.', 4000);
+      return { ok: false, code: 'NO_SELECTION' };
+    }
+    // The content script runs the shared SPEAK pipeline and shows the floating
+    // controls; the selection text is a fallback for when the click collapsed it.
+    const delivered = await sendToTab(tabId, {
+      target: TARGET.UI,
+      type: 'command',
+      action: 'read-selection',
+      text: selection,
+    });
+    return { ok: delivered, delivered };
+  }
+
+  if (id === MENU_IDS.READ_CLIPBOARD) {
+    return readClipboardAndSpeak(tabId, tab);
+  }
+
+  if (id === MENU_IDS.TOGGLE_PAUSE) {
+    return togglePlaybackAction();
+  }
+
+  if (id === MENU_IDS.STOP) {
+    return stopPlaybackAction();
+  }
+
+  return { ok: false, error: 'unknown-menu-item' };
+}
+
+export async function handleCommand(command, tab) {
+  if (command === COMMANDS.READ_SELECTION) {
+    const target = await resolveTab(tab);
+    const tabId = target?.id;
+    const delivered = await sendToTab(tabId, {
+      target: TARGET.UI,
+      type: 'command',
+      action: 'read-selection',
+    });
+    return { ok: delivered, delivered };
+  }
+
+  if (command === COMMANDS.TOGGLE_PAUSE) {
+    return togglePlaybackAction();
+  }
+
+  if (command === COMMANDS.STOP) {
+    return stopPlaybackAction();
+  }
+
+  return { ok: false, error: 'unknown-command' };
+}
+
+function onSelectionMessage(message, sender) {
+  const tabId = sender?.tab?.id;
+  if (typeof tabId === 'number') {
+    selectionByTab.set(tabId, message.hasSelection === true);
+    focusedTabId = tabId;
+  }
+  syncContextMenuState();
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
 // Message routing
 // ---------------------------------------------------------------------------
 
@@ -779,6 +1103,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.target !== TARGET.BACKGROUND) return false;
+
+  // Content scripts report whether their tab has a selection so the context
+  // menu can enable/disable "Đọc đoạn đang chọn" (see syncContextMenuState).
+  if (message.type === CONTEXT_MSG.SELECTION) {
+    sendResponse(onSelectionMessage(message, sender));
+    return false;
+  }
 
   // The native transport is answered here; it never reaches the offscreen
   // document (which has no connectNative anyway).
@@ -972,6 +1303,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 
 async function boot() {
+  setupContextMenus();
   await migrateSettings();
   const settings = { ...DEFAULTS, ...(await readSettings()) };
   // "Bấm là đọc ngay": load the model with the browser, not with the click.
@@ -981,8 +1313,30 @@ async function boot() {
 chrome.runtime.onInstalled.addListener(boot);
 chrome.runtime.onStartup.addListener(boot);
 
+// Right-click items and global shortcuts (Alt+Shift+R/P/S by default; rebindable
+// in chrome://extensions/shortcuts).
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  handleContextMenuClick(info, tab).catch((error) => {
+    console.warn('[tts] context menu action failed', error);
+  });
+});
+
+chrome.commands.onCommand.addListener((command, tab) => {
+  handleCommand(command, tab).catch((error) => {
+    console.warn('[tts] shortcut action failed', command, error);
+  });
+});
+
+chrome.tabs.onActivated.addListener((activeInfo) => {
+  if (typeof activeInfo?.tabId === 'number') focusedTabId = activeInfo.tabId;
+  syncContextMenuState();
+});
+
 // Do not keep reading for a tab that no longer exists.
 chrome.tabs.onRemoved.addListener(async (tabId) => {
+  selectionByTab.delete(tabId);
+  if (focusedTabId === tabId) focusedTabId = null;
+  syncContextMenuState();
   try {
     if (!(await hasOffscreenDocument())) return;
     await chrome.runtime.sendMessage({ target: TARGET.OFFSCREEN, type: MSG.STOP, tabId });
