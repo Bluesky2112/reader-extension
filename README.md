@@ -36,6 +36,12 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
   VieNeu không tự chia chunk sau normalize (số/ngày/từ viết tắt) và chèn `.`/silence ở chỗ
   không có dấu câu. *Lưu ý giới hạn VieNeu:* `10/2025` bị đọc thành "mười năm hai nghìn
   không trăm hai mươi lăm" — muốn đúng ngày tháng, viết "tháng 10 năm 2025" trong văn bản.
+  Extension đã chuẩn hóa sẵn ngày/giờ/%/số thập phân trước khi gửi engine (xem mục
+  [Chuẩn hóa tiếng Việt & từ điển phát âm](#chuẩn-hóa-tiếng-việt--từ-điển-phát-âm)).
+- **Chuẩn hóa tiếng Việt & từ điển phát âm**: trước khi gửi engine, text được áp dụng **từ điển
+  phát âm tùy chỉnh** (tên riêng/viết tắt) rồi **chuẩn hóa built-in** (ngày tháng, giờ, `%`, số
+  thập phân) — cùng một điểm chung cho cả VieNeu (native) và giọng hệ điều hành. Bật/tắt trong
+  popup; không ghi text/từ điển ra log, không gọi mạng/model.
 - **Dự phòng giọng hệ điều hành**: host chưa cài, `MODEL_MISSING`/`VOICES_MISSING`/
   `LICENSE_REFUSED`, host chết giữa câu, hoặc nạp model quá lâu ⇒ đọc bằng `speechSynthesis`,
   có toast nêu lý do; watchdog 35 s không để UI treo.
@@ -78,6 +84,51 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
 - **Đồng bộ trạng thái**: offscreen phát event `playback` (`idle`/`playing`/`paused`, engine,
   rate, giọng, `tabId`); content cập nhật nhãn nút nổi, popup hiển thị trạng thái
   Đang đọc/Tạm dừng/Chưa đọc và đồng bộ slider tốc độ. Watchdog 35 s không chạy khi tạm dừng.
+
+## Chuẩn hóa tiếng Việt & từ điển phát âm
+
+- **Điểm áp dụng chung**: `offscreen.js` gọi `prepareSpeechText()` trong `lib/speech-rules.js`
+  ngay sau khi nhận `tts/speak` (message mang snapshot settings do background gửi), **trước khi**
+  chia câu/`chunkForSpeech()` cho giọng hệ điều hành và trước khi gửi `speak` cho native host.
+  Vì vậy cả 2 engine luôn nhận cùng văn bản đã xử lý. Hàm thuần, không mạng, không model, không
+  log.
+- **Thứ tự**: (1) từ điển phát âm tùy chỉnh theo thứ tự rule → (2) chuẩn hóa built-in (nếu bật).
+  URL, email, link/ảnh markdown và code span (`...`) được giữ nguyên, không bị sửa.
+- **Built-in chuẩn hóa tiếng Việt** (toggle *Chuẩn hóa tiếng Việt trước khi đọc* trong popup,
+  mặc định **bật**; tắt thì text gửi engine nguyên văn, từ điển vẫn áp dụng):
+  - `10/2025` → "tháng mười năm hai nghìn không trăm hai mươi lăm";
+  - `10/12/2025` → "ngày mười tháng mười hai năm hai nghìn không trăm hai mươi lăm";
+  - `14:30` → "mười bốn giờ ba mươi" (`14:00` → "mười bốn giờ"; phút < 10 thêm "lẻ");
+  - `50%` → "năm mươi phần trăm" (dấu `%` lẻ → "phần trăm");
+  - `6,5 triệu đô` → "sáu phẩy năm triệu đô" (dấu phẩy là dấu thập phân; phần lẻ đọc từng chữ số).
+  - Ngày/giờ không hợp lệ (`32/13/2025`, `25:99`) được giữ nguyên; số nguyên thuần như `2023`
+    không bị đổi; kết quả sau cùng giới hạn `MAX_TEXT_LENGTH` (20 000 ký tự) cho an toàn.
+- **Từ điển phát âm tùy chỉnh** (popup → card *Từ điển phát âm*): lưu trong
+  `chrome.storage.sync` cùng các settings khác (khóa `speechDictionary` — nhờ vậy service worker
+  tự đưa vào snapshot settings gửi offscreen), tối đa **100 rule** và **6000 byte JSON** để chừa
+  quota 8 KB/item của `storage.sync`. Mỗi rule là một object JSON:
+
+  ```json
+  [
+    { "find": "OpenAI", "replace": "ô pần ai" },
+    { "find": "\\bAI\\b", "replace": "ây ai", "mode": "regex", "caseSensitive": true }
+  ]
+  ```
+
+  - Mặc định: `mode: "literal"`, `wholeWord: true` (chỉ khớp trọn từ, không khớp giữa `apis`),
+    `caseSensitive: false` (không phân biệt hoa thường). Đổi bằng `"wholeWord": false`,
+    `"caseSensitive": true`; `"mode": "regex"` bật regex có kiểm soát (không tự thêm cờ lạ, dùng
+    được nhóm bắt `$1`, nhưng bị chặn pattern sai cú pháp / khớp chuỗi rỗng / lượng từ lồng nhau
+    và giới hạn độ dài).
+  - Chống rule rỗng (`find` trống), rule quá dài (`find` > 80, `replace` > 200 ký tự) và vòng lặp
+    (`replace` chứa lại `find`); mỗi rule chỉ chạy một lượt nên không lặp vô hạn. Lỗi validation
+    hiện rõ theo số thứ tự rule trong popup (`Rule 2: ...`) và **không lưu** bản sai. Từ điển hỏng
+    trong storage bị bỏ qua an toàn (đọc text gốc).
+  - Nút trong popup: **Thêm rule mẫu** (chèn rule mẫu vào textarea để sửa), **Lưu** (validate rồi
+    ghi storage), **Xóa hết** (lưu mảng rỗng), **Khôi phục mặc định** (về `DEFAULTS.speechDictionary`
+    = `[]`).
+- **Riêng tư**: không log nội dung text hay từ điển (offscreen/speech-rules không console.log
+  text; popup chỉ báo số rule/thông báo lỗi validate).
 
 ## Phím tắt, menu chuột phải & đọc clipboard
 
