@@ -47,6 +47,12 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
   phát âm tùy chỉnh** (tên riêng/viết tắt) rồi **chuẩn hóa built-in** (ngày tháng, giờ, `%`, số
   thập phân) — cùng một điểm chung cho cả VieNeu (native) và giọng hệ điều hành. Bật/tắt trong
   popup; không ghi text/từ điển ra log, không gọi mạng/model.
+- **Làm sạch văn bản trước khi đọc (TEXT2SPEAK-16)**: trước từ điển/chuẩn hóa, text được bỏ
+  markdown, emoji, URL và email (giữ dấu câu, xuống dòng và số như `6,5`, `3.14%`, `2023`) và
+  mở rộng một danh sách viết tắt tiếng Việt an toàn (`TP.HCM`, `VD`, `v.v.`…). Hai toggle
+  *Làm sạch văn bản trước khi đọc* và *Mở rộng viết tắt tiếng Việt* lưu trong settings, mặc định
+  bật; cùng áp dụng cho cả 2 engine, không đụng nội dung copy gốc của trang. Xem mục
+  [Làm sạch văn bản trước khi đọc](#làm-sạch-văn-bản-trước-khi-đọc-text2speak-16).
 - **Dự phòng giọng hệ điều hành**: host chưa cài, `MODEL_MISSING`/`VOICES_MISSING`/
   `LICENSE_REFUSED`, host chết giữa câu, hoặc nạp model quá lâu ⇒ đọc bằng `speechSynthesis`,
   có toast nêu lý do; watchdog 35 s không để UI treo.
@@ -160,6 +166,32 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
     = `[]`).
 - **Riêng tư**: không log nội dung text hay từ điển (offscreen/speech-rules không console.log
   text; popup chỉ báo số rule/thông báo lỗi validate).
+
+## Làm sạch văn bản trước khi đọc (TEXT2SPEAK-16)
+
+- **Thứ tự pipeline**: `cleanText()` (`lib/clean-text.js`) → từ điển phát âm tùy chỉnh →
+  chuẩn hóa built-in → chia câu/chunk. `offscreen.js` gọi `cleanText()` ngay trong `handleSpeak`
+  trước `prepareSpeechText()`, nên **cả VieNeu (native) lẫn giọng hệ điều hành** nhận cùng văn
+  bản đã làm sạch. Chỉ văn bản gửi đi đọc bị đổi; nội dung copy gốc trên trang không bị đụng.
+- **Hai toggle trong popup** (lưu `chrome.storage.sync`, đi kèm snapshot settings tới offscreen;
+  mặc định **bật**):
+  - *Làm sạch văn bản trước khi đọc* (`cleanText`): bỏ fenced code block, link/ảnh markdown
+    (link giữ chữ hiển thị, ảnh bỏ), heading `#`, quote `>`, bullet `-`/`*`/`+`/`•`, marker
+    nhấn mạnh `**`/`__`/`*`/`_` (giữ `snake_case`), dấu backtick inline, emoji/ký tự trang trí,
+    URL trần và email (dấu câu cuối URL như `,`/`.` được giữ lại).
+  - *Mở rộng viết tắt tiếng Việt* (`cleanAbbreviations`): danh sách nhỏ, khớp **trọn từ** theo
+    biên chữ Unicode: `TP.HCM`/`TP HCM`/`TPHCM` → "thành phố Hồ Chí Minh", `TP.HN` → "thành
+    phố Hà Nội", `TP` → "thành phố", `VN` → "Việt Nam", `VD` → "ví dụ", `v.v.` → "vân vân",
+    `UBND`, `NXB`, `PGS.TS`/`PGS`/`GS`/`TS`/`ThS`/`BS`, `ĐH`, `CĐ`. Các viết tắt chữ hoa phân
+    biệt hoa thường nên từ thường (`video`, `ví dụ`, `và`, `tp`, `VDS`…) không bị đổi.
+- **Được giữ nguyên**: dấu câu `. , ; : ? ! …`, newline (để host/OS ngắt nghỉ đúng chỗ), số
+  thập phân `6,5`/`3.14`, `%` và số như `2023` (`6,5 triệu đô.` / `2023 ổng nghỉ.` không bị
+  phá); khoảng trắng gộp an toàn, dòng trống thừa gộp còn một newline; đầu vào/đầu ra giới hạn
+  `MAX_TEXT_LENGTH` (20 000 ký tự). Hàm thuần, không DOM/mạng/log và **idempotent**
+  (`cleanText(cleanText(x)) === cleanText(x)`).
+- **Tùy chọn API thuần**: `cleanText(text, { markdown, emoji, removeUrls, removeEmails,
+  abbreviations })` — mặc định `true`; đặt `removeUrls: false` / `removeEmails: false` để giữ
+  nguyên URL/email (chúng không bị markdown/viết tắt sửa).
 
 ## Phím tắt, menu chuột phải & đọc clipboard
 
