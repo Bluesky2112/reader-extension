@@ -40,7 +40,7 @@
        branch is missing; -SkipModel skips the model step entirely.
     4. Writes voices.json (25 voices from the vieneu package asset
        assets\voices_v3_turbo.json, schema 2, UTF-8 without BOM, default voice
-       "Adam bua" as first preset) when -VoicesFile / $env:READALOUD_VOICES /
+       "Adam b" + U+1EF1 + "a" as first preset) when -VoicesFile / $env:READALOUD_VOICES /
        %APPDATA%\CVSS\voices\voices.json is missing. An existing voices.json
        is NEVER overwritten.
     5. Runs host\install.ps1 with the resolved -PythonPath / -ModelDir /
@@ -373,7 +373,7 @@ function Ensure-Model {
 function Ensure-Voices {
   param(
     [Parameter(Mandatory)][string]$VoicesFilePath,
-    [Parameter(Mandatory)][string]$PythonExe
+    [string]$PythonExe = ''
   )
   if (Test-Path -LiteralPath $VoicesFilePath -PathType Leaf) {
     Write-Host "  Voices: already exists at $VoicesFilePath - kept as-is (never overwritten)."
@@ -399,8 +399,8 @@ if out.exists():
     sys.exit(0)
 src = pathlib.Path(vieneu.__file__).parent / "assets" / "voices_v3_turbo.json"
 names = list(json.loads(src.read_text(encoding="utf-8"))["presets"].keys())
-if not names:
-    raise SystemExit("vieneu presets list is empty")
+if len(names) != 25:
+    raise SystemExit(f"expected 25 Vieneu v3 Turbo voices, got {len(names)}")
 out.parent.mkdir(parents=True, exist_ok=True)
 payload = {"schema": 2, "model": "vieneu-v3-turbo", "voices": names}
 out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -472,7 +472,7 @@ function Write-NextSteps {
   Write-Host 'Next steps:'
   Write-Host '  1) Reload the extension in edge://extensions or chrome://extensions (Load unpacked once if new).'
   Write-Host '  2) Reload the reading tab.'
-  Write-Host '  3) Select a sentence and click the Read button - the popup should show 25 voices (default Adam bua).'
+  Write-Host "  3) Select a sentence and click the Read button - the popup should show 25 voices (default Adam b$([char]0x1EF1)a)."
   Write-Host 'Only run bootstrap again when host/ code changes after a merge/pull (or popup warns the host is outdated).'
   Write-Host 'A normal browser restart/reboot does NOT need this script: the browser spawns the installed host itself.'
   Write-Host ''
@@ -731,14 +731,23 @@ function Invoke-InstallFlow {
 
   Write-Host ''
   Write-Host '[4/5] Install native host (host\install.ps1) with the resolved paths'
-  $installArgs = @{
-    PythonPath = $finalPython
-    ModelDir   = $resolvedModelDir
-    VoicesFile = $resolvedVoicesFile
-    InstallDir = $InstallDir
+  if ($WhatIfPreference -and -not (Test-PythonExe -Path $finalPython)) {
+    # host\install.ps1 rejects a -PythonPath that does not exist yet, so on a
+    # fresh machine (-WhatIf, venv would be created later) preview its work
+    # instead of calling it with the not-yet-created venv interpreter.
+    Write-Host "  Would run host\install.ps1 -PythonPath `"$finalPython`" -ModelDir `"$resolvedModelDir`" -VoicesFile `"$resolvedVoicesFile`" -InstallDir `"$InstallDir`" -WhatIf"
+    Write-Host "  Would copy host files to $hostDir, write $launcherPath, write the native host manifest and register HKCU NativeMessagingHosts keys for Chrome/Edge/Chromium/Brave."
+    Write-Host "  (preview only: $finalPython does not exist yet and would be created in [1/5])"
+  } else {
+    $installArgs = @{
+      PythonPath = $finalPython
+      ModelDir   = $resolvedModelDir
+      VoicesFile = $resolvedVoicesFile
+      InstallDir = $InstallDir
+    }
+    if ($WhatIfPreference) { $installArgs['WhatIf'] = $true }
+    & $installScript @installArgs
   }
-  if ($WhatIfPreference) { $installArgs['WhatIf'] = $true }
-  & $installScript @installArgs
 
   Write-Host ''
   Write-Host '[5/5] Smoke test installed host\_smoke.py'

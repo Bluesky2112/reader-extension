@@ -89,6 +89,21 @@ function Resolve-FullPath {
   return $full
 }
 
+function Test-UsablePythonExe {
+  <# True only for a real, non-empty python.exe (never a .cmd/.bat shim or
+     the 0-byte Microsoft Store alias). Used so -WhatIf never hands
+     host\install.ps1 a stale/nonexistent -PythonPath. #>
+  param([string]$Path)
+  if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+  if ([IO.Path]::GetExtension($Path) -ne '.exe') { return $false }
+  try {
+    return (Get-Item -LiteralPath $Path -Force).Length -gt 0
+  } catch {
+    return $false
+  }
+}
+
 function Read-LauncherValues {
   <# Read the `set "NAME=VALUE"` READALOUD_* pairs from launcher.cmd. #>
   param([Parameter(Mandatory)][string]$LauncherPath)
@@ -199,7 +214,13 @@ if ($WhatIfPreference) { $installArgs['WhatIf'] = $true }
 
 Write-Host ''
 Write-Host '[1/3] Copy host files and regenerate launcher.cmd (host\install.ps1)'
-if ($PSCmdlet.ShouldProcess($InstallDir, 'Run host\install.ps1')) {
+if ($WhatIfPreference -and -not (Test-UsablePythonExe -Path $PythonPath)) {
+  # install.ps1 requires a real python.exe even in preview mode; show the
+  # step instead of crashing on a stale/missing launcher READALOUD_PY or blank PATH.
+  $pythonLabel = if ([string]::IsNullOrWhiteSpace($PythonPath)) { '(none resolved yet)' } else { "'$PythonPath'" }
+  Write-Host "  Would run host\install.ps1 -InstallDir `"$InstallDir`" once a usable python.exe is available (resolved PythonPath: $pythonLabel)."
+  Write-Host '  Preview skipped calling install.ps1 because no real python.exe exists yet; without -WhatIf it auto-detects or stops with setup instructions.'
+} elseif ($PSCmdlet.ShouldProcess($InstallDir, 'Run host\install.ps1')) {
   & $installScript @installArgs
 } elseif ($WhatIfPreference) {
   # Preview with the installer's own -WhatIf so every copy/registry step is shown.
@@ -243,7 +264,7 @@ if ($WhatIfPreference) {
     $preview = Read-LauncherValues -LauncherPath $launcherPath
     if ($preview.ContainsKey('READALOUD_PY')) { $previewPython = $preview['READALOUD_PY'] }
   }
-  if ($previewPython) {
+  if ($previewPython -and (Test-UsablePythonExe -Path $previewPython)) {
     Write-Host "  Would run: `"$previewPython`" -u `"$hostDir\_smoke.py`""
   } else {
     Write-Host '  Would run host\_smoke.py once install.ps1 resolves python.exe.'

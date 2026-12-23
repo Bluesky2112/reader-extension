@@ -47,14 +47,35 @@ function findPowerShell() {
 
 const POWERSHELL = findPowerShell();
 const SKIP = POWERSHELL ? false : 'PowerShell is not available on this machine';
+// Prefer the full Windows PowerShell 5.1 path so tests that scrub PATH still work.
+const POWERSHELL_FULL = (() => {
+  if (process.platform !== 'win32') return POWERSHELL;
+  const candidate = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  return existsSync(candidate) ? candidate : POWERSHELL;
+})();
 
-const runPowerShell = (args, timeout = 90_000) =>
-  spawnSync(POWERSHELL, args, {
+const runPowerShell = (args, timeout = 90_000, env = process.env) =>
+  spawnSync(POWERSHELL_FULL, args, {
     cwd: ROOT,
     encoding: 'utf8',
     timeout,
-    env: { ...process.env },
+    env,
   });
+
+// Environment without READALOUD_* / HF_HOME overrides, to simulate a fresh machine.
+const freshMachineEnv = (overrides = {}) => {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^readaloud_/iu.test(key) || /^hf_home$/iu.test(key)) delete env[key];
+  }
+  for (const [name, value] of Object.entries(overrides)) {
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === name.toLowerCase()) delete env[key];
+    }
+    env[name] = value;
+  }
+  return env;
+};
 
 const describeResult = (result) =>
   `status=${result.status} signal=${result.signal} error=${result.error?.message || ''}\n` +
@@ -171,6 +192,7 @@ test('scripts/bootstrap.ps1: voices.json from vieneu, schema 2, UTF-8 no BOM, ne
   assert.ok(source.includes('assets') && source.includes('voices_v3_turbo.json'),
     'must read vieneu assets\\voices_v3_turbo.json');
   assert.match(source, /"schema":\s*2/u, 'must write schema 2');
+  assert.match(source, /len\(names\)\s*!=\s*25/u, 'must verify the generated list has 25 voices before writing');
   assert.match(source, /encoding="utf-8"/u, 'Python must write UTF-8 without BOM');
   assert.doesNotMatch(source, /ensure_ascii\s*=\s*True/u, 'voice names must be written as UTF-8, not escaped ASCII');
 
@@ -322,6 +344,89 @@ test('scripts/bootstrap.ps1 -WhatIf: complete model layout is skipped (no networ
     assert.match(missingOut, /Would download OpenMOSS-Team\/MOSS-Audio-Tokenizer-Nano-ONNX/u, missingOut);
     assert.equal(existsSync(emptyModelDir), false, 'preview must not create the model dir');
     assert.equal(existsSync(installDir), false, 'preview must not create the install dir');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('scripts/bootstrap.ps1 -WhatIf: fresh machine preview without -PythonPath or a venv yet succeeds and writes nothing', { skip: SKIP }, () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'readaloud-bootstrap-'));
+  try {
+    const installDir = path.join(tmp, 'ReadAloudLite');
+    const modelDir = path.join(tmp, 'missing-models');
+    const voicesFile = path.join(tmp, 'voices.json');
+    const env = freshMachineEnv();
+
+    const result = runPowerShell([
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT,
+      '-WhatIf', '-SkipModel',
+      '-ModelDir', modelDir,
+      '-VoicesFile', voicesFile,
+      '-InstallDir', installDir,
+    ], 90_000, env);
+    assert.equal(result.status, 0, `fresh-machine -WhatIf must not fail: ${describeResult(result)}`);
+    const output = `${result.stdout || ''}\n${result.stderr || ''}`;
+    for (const marker of ['[1/5]', '[2/5]', '[3/5]', '[4/5]', '[5/5]', 'Would install Python 3.11', 'Would create venv']) {
+      assert.ok(output.includes(marker), `fresh-machine preview must print ${marker}: ${output}`);
+    }
+    assert.match(output, /Mode\s*:\s*auto -> install/u, 'no launcher.cmd must select install');
+    assert.match(output, /Would run host\\install\.ps1 -PythonPath ".*\\venv\\Scripts\\python\.exe"/u,
+      `preview must show the resolved install.ps1 call: ${output}`);
+    assert.match(output, /Would copy host files .*NativeMessagingHosts/u, `preview must describe install.ps1 output: ${output}`);
+    assert.match(output, /Would run smoke test/u, 'preview must show the smoke step');
+    assert.match(output, /nothing was downloaded, installed, copied or written/u, output);
+    assert.doesNotMatch(`${result.stderr || ''}`, /Cannot bind argument|Không thấy python\.exe/u,
+      `preview must not fail on the not-yet-created venv python: ${describeResult(result)}`);
+    assert.equal(existsSync(installDir), false, 'fresh-machine preview must not create the install dir');
+    assert.equal(existsSync(modelDir), false, 'fresh-machine preview must not create the model dir');
+    assert.equal(existsSync(voicesFile), false, 'fresh-machine preview must not create voices.json');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('scripts/bootstrap.ps1 -WhatIf: update preview with stale launcher paths and no usable python on PATH succeeds and writes nothing', { skip: SKIP }, () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'readaloud-bootstrap-'));
+  try {
+    const installDir = path.join(tmp, 'ReadAloudLite');
+    const hostDir = path.join(installDir, 'host');
+    mkdirSync(hostDir, { recursive: true });
+    const launcher = path.join(hostDir, 'launcher.cmd');
+    const originalLauncher = [
+      '@echo off',
+      `set "READALOUD_PY=${path.join(tmp, 'stale', 'python.exe')}"`,
+      `set "READALOUD_MODEL=${path.join(tmp, 'stale-models')}"`,
+      `set "READALOUD_VOICES=${path.join(tmp, 'stale-voices.json')}"`,
+      '"%READALOUD_PY%" -u "%~dp0host.py"',
+      '',
+    ].join('\r\n');
+    writeFileSync(launcher, originalLauncher, 'utf8');
+
+    const modelDir = path.join(tmp, 'models');
+    const voicesFile = path.join(tmp, 'voices.json');
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+    const env = freshMachineEnv({ Path: `${systemRoot}\\System32;${systemRoot}` });
+
+    const result = runPowerShell([
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT,
+      '-WhatIf', '-NoKill', '-SkipModel',
+      '-ModelDir', modelDir,
+      '-VoicesFile', voicesFile,
+      '-InstallDir', installDir,
+    ], 90_000, env);
+    assert.equal(result.status, 0, `update -WhatIf without any python must not crash: ${describeResult(result)}`);
+    const output = `${result.stdout || ''}\n${result.stderr || ''}`;
+    assert.match(output, /Mode\s*:\s*auto -> update/u, 'existing launcher.cmd must select update');
+    assert.match(output, /Python\s*:\s*\(auto-detect preview\)/u, output);
+    assert.match(output, /Delegating .* scripts\\update-host\.ps1/u, output);
+    for (const marker of ['[1/3]', '[2/3]', '[3/3]', 'Skipped (-NoKill)', 'nothing was copied', 'nothing was downloaded, installed, copied or written']) {
+      assert.ok(output.includes(marker), `update preview must print ${marker}: ${output}`);
+    }
+    assert.doesNotMatch(`${result.stderr || ''}`, /Cannot bind argument|Không thấy python\.exe/u,
+      `preview must not fail on missing python: ${describeResult(result)}`);
+    assert.equal(readFileSync(launcher, 'utf8'), originalLauncher, 'launcher.cmd must not be modified in -WhatIf');
+    assert.equal(existsSync(modelDir), false, 'update preview must not create the model dir');
+    assert.equal(existsSync(voicesFile), false, 'update preview must not create voices.json');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
