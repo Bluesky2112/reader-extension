@@ -440,31 +440,29 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
 > **Tải ở đâu:** repo công khai <https://github.com/Bluesky2112/reader-extension>. Extension
 > **không có trên Chrome Web Store** — bạn tải mã nguồn rồi nạp bằng **Load unpacked** (bước 2).
 
-0. Chuẩn bị trên máy mới (chi tiết + lệnh ở [`docs/setup.md`](docs/setup.md)):
-   - Tải mã nguồn: `git clone https://github.com/Bluesky2112/reader-extension.git` (hoặc
-     [ZIP main](https://github.com/Bluesky2112/reader-extension/archive/refs/heads/main.zip)).
-     Tránh đặt repo trong `Program Files` hoặc thư mục đồng bộ OneDrive.
-   - Cài **Python 3.11 64-bit** (<https://www.python.org/downloads/windows/>), tạo venv tại
-     `%LOCALAPPDATA%\ReadAloudLite\venv` rồi
-     `pip install -r .\host\requirements.txt` (packages `vieneu`, `onnxruntime`, `soundfile`,
-     `librosa` — tải từ PyPI).
-   - Tải model (~581 MB) từ Hugging Face vào `%LOCALAPPDATA%\ReadAloudLite\models`:
-     [`pnnbao-ump/VieNeu-TTS-v3-Turbo`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo)
-     (chỉ subset `onnx_update/*`, ~475 MB — **không** tải cả repo ~10 GB)
-     + [`OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX`](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX).
-   - Tạo `%APPDATA%\CVSS\voices\voices.json` (25 giọng: dán trực tiếp hoặc sinh từ package
-     `vieneu` — xem `docs/setup.md` bước 4).
-   - Chỉ khi chạy test: cài **Node.js ≥ 22** từ <https://nodejs.org/en/download/>.
+0. Tải mã nguồn: `git clone https://github.com/Bluesky2112/reader-extension.git` (hoặc
+   [ZIP main](https://github.com/Bluesky2112/reader-extension/archive/refs/heads/main.zip)).
+   Tránh đặt repo trong `Program Files` hoặc thư mục đồng bộ OneDrive.
 
-1. Cài native host (một lần, không cần admin) — tại thư mục gốc repo (nơi có `manifest.json`):
+1. **Cài đặt một lệnh cho máy mới** (không cần admin) — tại thư mục gốc repo (nơi có
+   `manifest.json`):
 
    ```powershell
-   powershell -ExecutionPolicy Bypass -File .\host\install.ps1
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1
    ```
 
-   Script kiểm tra venv/model/voices, copy host vào `%LOCALAPPDATA%\ReadAloudLite`,
-   ghi manifest native và đăng ký `HKCU` cho Chrome + Edge (kèm Chromium/Brave),
-   rồi in ra extension ID suy từ `key` trong `manifest.json`.
+   Script idempotent này tự cài **Python 3.11 64-bit** per-user nếu chưa có (winget, fallback
+   installer python.org silent), tạo venv `%LOCALAPPDATA%\ReadAloudLite\venv` +
+   `pip install -r host\requirements.txt` (`vieneu`, `onnxruntime`, `soundfile`, `librosa`), tải
+   model VieNeu (~581 MB: backbone chỉ subset `onnx_update/*` ~475 MB — **không** tải cả repo
+   ~10 GB — + codec MOSS) vào `%LOCALAPPDATA%\ReadAloudLite\models`, tạo
+   `%APPDATA%\CVSS\voices\voices.json` (25 giọng từ package `vieneu`, không ghi đè file đã có),
+   chạy `host\install.ps1` (copy host vào `%LOCALAPPDATA%\ReadAloudLite`, ghi manifest native +
+   registry `HKCU` Chrome/Edge/Chromium/Brave) và chạy `host\_smoke.py`. Xem trước:
+   `-WhatIf`; các cờ `-Offline`, `-SkipModel`, `-PythonPath`, `-ModelDir`, `-VoicesFile`,
+   `-InstallDir`, `-Verbose`. Chi tiết từng bước thủ công (low-level) và xử lý sự cố:
+   [`docs/setup.md`](docs/setup.md). Chỉ khi chạy test mới cần **Node.js ≥ 22**
+   (<https://nodejs.org/en/download/>).
 
 2. `edge://extensions` (hoặc `chrome://extensions`) → Developer mode → **Load unpacked**
    → chọn thư mục repo này. Sau khi sửa code, bấm **Reload**.
@@ -478,24 +476,29 @@ lên máy chủ. Nếu chưa cài host, extension tự đọc bằng giọng h�
 
 Merge repo **không** tự cập nhật bản host đã cài trong `%LOCALAPPDATA%\ReadAloudLite\host`
 (native manifest trỏ vào bản copy đó), và tiến trình python đang chạy còn giữ
-`tts_engine.py` cũ trong RAM. Khi code `host/` thay đổi, chạy **một lệnh** từ thư mục gốc
+`tts_engine.py` cũ trong RAM. Khi code `host/` thay đổi, chạy lại **một lệnh** từ thư mục gốc
 repo (idempotent, không cần admin):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-host.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1
+# hoặc tường minh: ... .\scripts\bootstrap.ps1 -Mode update   (thêm -WhatIf / -NoKill nếu muốn)
 ```
 
-Script đọc cấu hình Python/model/voices từ `host\launcher.cmd` hiện có (hoặc tham số
-`-PythonPath`/`-ModelDir`/`-VoicesFile` / biến môi trường `READALOUD_*`), chạy
-`host\install.ps1` (copy host mới + sinh lại `launcher.cmd`), dừng đúng tiến trình host
-python có command line `ReadAloudLite\host\host.py`, rồi chạy `host\_smoke.py` để xác nhận
-host mới tổng hợp được tiếng. Hỗ trợ `-WhatIf` (xem trước, không đổi gì) và `-NoKill`
-(không dừng host cũ). Sau đó **Reload** extension trong `edge://extensions` /
-`chrome://extensions` và **Reload tab** đang đọc.
+`-Mode auto` (mặc định) thấy đã có `launcher.cmd` nên chạy luồng update: đọc cấu hình
+Python/model/voices từ `host\launcher.cmd` hiện có, **kiểm tra và sửa** đường dẫn sai/thiếu
+(ví dụ Python không import được packages hoặc model dir không tồn tại → dùng tham số/auto-detect),
+rồi gọi `scripts\update-host.ps1` (low-level, CLI cũ vẫn tương thích): chạy `host\install.ps1`
+(copy host mới + sinh lại `launcher.cmd`), dừng đúng tiến trình host python có command line
+`ReadAloudLite\host\host.py`, rồi chạy `host\_smoke.py` để xác nhận host mới tổng hợp được
+tiếng. Sau đó **Reload** extension trong `edge://extensions` / `chrome://extensions` và
+**Reload tab** đang đọc.
+
+`scripts\update-host.ps1` vẫn chạy trực tiếp được nếu chỉ muốn bước cập nhật low-level (hỗ trợ
+`-WhatIf`, `-NoKill`, `-PythonPath`/`-ModelDir`/`-VoicesFile`/`-InstallDir`).
 
 Khởi động lại trình duyệt hoặc reboot **không** cần chạy script: trình duyệt tự spawn
-`launcher.cmd` đã cài (host cũng tự thoát khi port đóng/EOF). Chỉ chạy `update-host.ps1`
-khi code `host/` trong repo đổi (hoặc popup báo **Host cũ — cần cập nhật**; host báo
+`launcher.cmd` đã cài (host cũng tự thoát khi port đóng/EOF). Chỉ chạy lại khi code `host/`
+trong repo đổi (hoặc popup báo **Host cũ — cần cập nhật**; host báo
 `host_version`/`host_build` trong frame `pong`/`status`, extension so với
 `MIN_HOST_VERSION` trong `lib/constants.js` và cảnh báo nếu thiếu version hoặc cũ hơn,
 không chặn đọc).
@@ -523,9 +526,10 @@ lib/playback.js         Hàng đợi phát gapless, hỗ trợ playbackRate (có
 lib/wav.js              Ghép PCM các frame WAV của host, tạo header WAV 48 kHz/16-bit/mono, base64, tên tệp an toàn (có kiểm thử).
 host/host.py            Vòng stdio native host: 4-byte LE + UTF-8 JSON, worker + watchdog.
 host/tts_engine.py      Nạp lười VieNeu, 25 giọng, chia câu, PCM 16-bit mono 48 kHz, cache RAM + cache đĩa PCM.
-host/install.ps1        Cài host, ghi registry HKCU (idempotent, không cần admin).
+host/install.ps1        Cài host, ghi registry HKCU (idempotent, không cần admin); low-level, không tự tải gì.
 host/uninstall.ps1      Gỡ host: xoá registry HKCU + thư mục cài đặt.
-scripts/update-host.ps1 Cập nhật host một lệnh: install lại + dừng đúng host cũ + chạy `_smoke.py`.
+scripts/bootstrap.ps1   Bootstrap 1 lệnh cho máy mới (Python 3.11 + venv + packages + model + voices.json + host + smoke) và update host khi code `host/**` đổi.
+scripts/update-host.ps1 Cập nhật host một lệnh (low-level): install lại + dừng đúng host cũ + chạy `_smoke.py`.
 docs/native-host.md     Hướng dẫn cài/cập nhật nhanh native host.
 docs/setup.md          Hướng dẫn cài đặt từ số 0: native host, load unpacked, kiểm tra, xử lý sự cố.
 docs/why-vieneu.md      Vì sao chọn kiến trúc này (tiếng Việt, kèm số đo).

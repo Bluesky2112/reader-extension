@@ -13,6 +13,56 @@ Python packages và tải model. Không cần quyền admin. Không cần Visual
 > [`native-host-packaging.md`](native-host-packaging.md) mô tả manifest + protocol để người dùng
 > tự đăng ký host bằng tay, nhưng **không** chứa bước cài hay registry nào ngoài Windows.
 
+## Quick start — một lệnh cho máy mới (khuyến nghị)
+
+Trên Windows 10/11 64-bit, sau khi tải mã nguồn (bước 1) và đứng ở thư mục gốc repo (nơi có
+`manifest.json`), chạy **một lệnh** (không cần admin, mọi thứ per-user trong
+`%LOCALAPPDATA%`, `%APPDATA%`, `HKCU`):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1
+```
+
+`scripts\bootstrap.ps1` tự làm toàn bộ phần cài đặt (idempotent — chạy lại bỏ qua phần đã có):
+
+1. Dò Python: `-PythonPath` → `$env:READALOUD_PY` →
+   `%LOCALAPPDATA%\ReadAloudLite\venv\Scripts\python.exe`; chưa có thì tự cài **Python 3.11
+   64-bit** per-user bằng winget (`Python.Python.3.11 --scope user`) hoặc fallback installer
+   python.org 64-bit chạy silent per-user. Chỉ nhận `python.exe` thật (bỏ qua alias Microsoft
+   Store 0 byte và shim `.cmd`/`.bat`) và kiểm tra import được `vieneu`/`onnxruntime`/`soundfile`/`librosa`.
+2. Tạo venv `%LOCALAPPDATA%\ReadAloudLite\venv` nếu chưa có rồi `pip install -r host\requirements.txt`
+   (bỏ qua nếu packages đã import được).
+3. Tải model VieNeu: `pnnbao-ump/VieNeu-TTS-v3-Turbo` chỉ `onnx_update/*` (~475 MB, **không**
+   tải cả repo ~10 GB) + `OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX` vào
+   `%LOCALAPPDATA%\ReadAloudLite\models` (hoặc `-ModelDir`/`READALOUD_MODEL`/`HF_HOME`); đủ 2
+   nhánh thì bỏ qua hoàn toàn, không gọi mạng.
+4. Sinh `voices.json` (25 giọng từ package `vieneu`, schema 2, UTF-8 không BOM) tại
+   `%APPDATA%\CVSS\voices\voices.json` nếu chưa có; **không bao giờ ghi đè** file đã có.
+5. Chạy `host\install.ps1` với đường dẫn đã resolve rồi chạy `host\_smoke.py` bản đã cài; smoke
+   lỗi (exit != 0) là fail rõ ràng.
+
+Sau khi xong: **Reload** extension trong `edge://extensions` / `chrome://extensions` và
+**Reload tab** đang đọc (lần đầu mới cần **Load unpacked** thư mục repo). Các bước 0–5 bên dưới
+là hướng dẫn thủ công chi tiết (low-level) để hiểu từng thành phần hoặc cài đặt/offline tuỳ chỉnh.
+
+**Cờ thường dùng:**
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1 -WhatIf        # xem trước, không tải/cài/ghi gì
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1 -Offline       # chỉ kiểm tra model đã đủ, fail rõ nếu thiếu
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1 -SkipModel     # bỏ bước tải model
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1 -Mode update    # cập nhật host theo code repo
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1 -NoKill -Verbose
+```
+
+Tham số đường dẫn: `-InstallDir`, `-PythonPath`, `-ModelDir`, `-VoicesFile`. `-Mode auto` (mặc
+định) tự chọn `install` khi chưa có `%LOCALAPPDATA%\ReadAloudLite\host\launcher.cmd`, `update`
+khi đã cài. **Khi nào update:** mỗi khi code `host/**` thay đổi sau merge/pull, chạy lại chính
+lệnh trên (hoặc `-Mode update`) rồi **Reload** extension + **Reload tab**. Update đọc cấu hình
+từ `launcher.cmd` hiện có và tự sửa đường dẫn sai/thiếu (Python không có packages, model dir
+không tồn tại) bằng tham số hoặc auto-detect. Khởi động lại trình duyệt/reboot **không** cần
+chạy script. `scripts\update-host.ps1` vẫn là low-level path tương thích CLI cũ.
+
 ## 0. Máy trống cần tải những gì?
 
 | Cần gì | Dùng để làm gì | Tải ở đâu | Bắt buộc? |
@@ -21,10 +71,10 @@ Python packages và tải model. Không cần quyền admin. Không cần Visual
 | Edge hoặc Chrome (Chromium ≥ 116) | Chạy extension | Edge: <https://www.microsoft.com/edge/download> · Chrome: <https://www.google.com/chrome/> (Edge có sẵn trên Windows) | Bắt buộc |
 | Mã nguồn extension | Chứa extension + `host\install.ps1` | Git: <https://github.com/Bluesky2112/reader-extension> · ZIP: <https://github.com/Bluesky2112/reader-extension/archive/refs/heads/main.zip> | Bắt buộc |
 | Git for Windows | `git clone` + cập nhật repo | <https://git-scm.com/downloads/win> | Khuyến nghị (có thể tải ZIP thay thế) |
-| Python 3.11 64-bit | Chạy native host | <https://www.python.org/downloads/windows/> → bản 3.11.x **Windows installer (64-bit)** | Bắt buộc |
-| Packages TTS | VieNeu + ONNX Runtime + soundfile + librosa | PyPI, cài bằng `pip install -r .\host\requirements.txt` (bước 2) | Bắt buộc |
-| Model VieNeu v3 Turbo + MOSS codec | Tổng hợp giọng 48 kHz | Hugging Face (2 repo, ~581 MB — bước 3; chỉ tải `onnx_update/*` của backbone, **không** tải cả repo ~10 GB) | Bắt buộc |
-| `voices.json` (25 giọng) | Danh sách giọng popup dùng | Tạo từ package `vieneu` đã cài (bước 4) hoặc copy từ máy khác | Bắt buộc |
+| Python 3.11 64-bit | Chạy native host | <https://www.python.org/downloads/windows/> → bản 3.11.x **Windows installer (64-bit)** hoặc để `scripts\bootstrap.ps1` tự cài per-user (winget / installer python.org silent) | Bắt buộc (bootstrap tự lo) |
+| Packages TTS | VieNeu + ONNX Runtime + soundfile + librosa | PyPI, cài bằng `pip install -r .\host\requirements.txt` (bước 2) hoặc `scripts\bootstrap.ps1` tự cài | Bắt buộc (bootstrap tự lo) |
+| Model VieNeu v3 Turbo + MOSS codec | Tổng hợp giọng 48 kHz | Hugging Face (2 repo, ~581 MB — bước 3; chỉ tải `onnx_update/*` của backbone, **không** tải cả repo ~10 GB) hoặc `scripts\bootstrap.ps1` tự tải | Bắt buộc (bootstrap tự lo) |
+| `voices.json` (25 giọng) | Danh sách giọng popup dùng | Tạo từ package `vieneu` đã cài (bước 4) hoặc copy từ máy khác; `scripts\bootstrap.ps1` tự sinh nếu thiếu (không ghi đè file đã có) | Bắt buộc (bootstrap tự lo) |
 | Node.js ≥ 22 | **Chỉ** để chạy test / E2E | <https://nodejs.org/en/download/> (LTS ≥ 22) | Chỉ khi phát triển/test |
 
 Ghi chú:
@@ -67,7 +117,10 @@ Test-Path .\manifest.json   # phải in True
 > `D:\reader-extension`). Tránh `C:\Program Files*` (cần quyền admin để sửa/ghi) và tránh thư mục
 > đồng bộ OneDrive/đám mây (hay khoá file, đồng bộ chậm khi Load unpacked/Reload).
 
-## 2. Cài Python 3.11, tạo venv và cài packages
+## 2. Cài Python 3.11, tạo venv và cài packages (thủ công / low-level)
+
+> `scripts\bootstrap.ps1` (Quick start) tự làm bước 2–3; giữ mục này để làm thủ công, offline
+> hoặc khi muốn dùng sẵn venv/model riêng.
 
 ### 2.1. Cài Python 3.11 (64-bit)
 
@@ -125,7 +178,10 @@ $py = "$env:LOCALAPPDATA\ReadAloudLite\venv\Scripts\python.exe"
 Kết quả phải in ra `3.8.5` hoặc mới hơn (lỗi `No module named vieneu` nghĩa là bạn đang dùng
 nhầm Python, không phải venv vừa tạo).
 
-## 3. Tải model VieNeu v3 Turbo (Hugging Face)
+## 3. Tải model VieNeu v3 Turbo (Hugging Face) (thủ công / low-level)
+
+> `scripts\bootstrap.ps1` (Quick start) tự tải đúng 2 repo dưới đây với `allow_patterns` và bỏ
+> qua nếu đã đủ; giữ mục này để chạy tay hoặc kiểm tra layout.
 
 Model nằm trên Hugging Face, gồm 2 repo công khai:
 
@@ -192,7 +248,10 @@ Ghi chú:
 - Không cần tải thủ công từng file; nếu tải tay từ trang repo thì phải giữ đúng cấu trúc
   `hub\models--<org>--<repo>\snapshots\<sha>\...` như trên.
 
-## 4. Tạo `voices.json` (25 giọng)
+## 4. Tạo `voices.json` (25 giọng) (thủ công / low-level)
+
+> `scripts\bootstrap.ps1` (Quick start) tự sinh file này nếu chưa có và không bao giờ ghi đè
+> file đã tồn tại; giữ mục này để tạo tay hoặc hiểu định dạng.
 
 Host đọc danh sách giọng từ `%APPDATA%\CVSS\voices\voices.json` (UTF-8, có hoặc không có BOM).
 File này **không có trong repo** (giống model, nó là dữ liệu cục bộ của người dùng). Định dạng
@@ -297,7 +356,10 @@ Ghi chú: host đối chiếu danh sách này với preset thật của package 
 giọng nào khớp host trả `VOICES_MISSING`. Vì vậy nếu nâng cấp `vieneu` và tên preset thay đổi,
 chạy lại đoạn tạo file trên.
 
-## 5. Cài native host
+## 5. Cài native host (low-level; máy mới dùng Quick start ở trên)
+
+> Máy mới chỉ cần `scripts\bootstrap.ps1` ở Quick start — nó tự làm bước 2–5. Phần dưới là
+> đường low-level để cài thủ công hoặc khi bạn đã chuẩn bị sẵn Python/venv/model/voices.
 
 Đứng ở thư mục gốc repo (nơi có `manifest.json`):
 
@@ -494,6 +556,8 @@ thật mới exit code 1. `test:e2e` **không** nằm trong `npm test`.
 
 | Hiện tượng | Nguyên nhân | Cách sửa |
 |---|---|---|
+| `bootstrap.ps1` báo không cài được Python 3.11 | Không có winget và không tải được installer từ python.org (mất mạng/proxy) | Cài Python 3.11 64-bit thủ công từ <https://www.python.org/downloads/windows/> rồi chạy lại `bootstrap.ps1` (tự làm tiếp venv + packages + model); hoặc truyền `-PythonPath` tới một Python 3.11 64-bit/venv sẵn có |
+| `bootstrap.ps1` báo model incomplete khi có `-Offline` | Thiếu một trong 2 nhánh `hub\models--*\snapshots\*` | Chạy lại không có `-Offline` khi có mạng, hoặc trỏ `-ModelDir`/`READALOUD_MODEL` tới cache đã tải đủ |
 | `install.ps1` báo "Không tìm thấy python.exe dùng được" | Chưa cài Python 3.11, chưa tạo venv, hoặc PATH chỉ có alias Microsoft Store 0 byte | Làm bước 2 (cài Python 3.11 64-bit từ python.org → tạo venv tại `%LOCALAPPDATA%\ReadAloudLite\venv`), rồi chạy lại; hoặc truyền `-PythonPath` tới `venv\Scripts\python.exe` |
 | Cảnh báo "Python này không thấy gói vieneu, onnxruntime, …" | Installer bắt được `python` hệ thống trên PATH, không phải venv TTS | Cài packages vào đúng venv (`& $py -m pip install -r .\host\requirements.txt`) rồi chạy lại, hoặc `-PythonPath` tới venv đã cài |
 | `pip install` lỗi mạng / không tải được package | Máy chưa có mạng hoặc proxy chặn PyPI | Kiểm tra mạng/proxy, chạy lại `pip install -r .\host\requirements.txt`; cần mạng ở bước này |
