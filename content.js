@@ -695,6 +695,126 @@
     }
     return -1;
   }
+
+  // Double-click sentence/paragraph selection helpers (TEXT2SPEAK-22).
+  // Mirrors lib/article.js; content scripts cannot import ES modules.
+  const SENTENCE_TERMINATORS = ['.', '!', '?', '\u2026', '\u3002', '\uff01', '\uff1f'];
+  const SENTENCE_CLOSERS = ['"', "'", '\u201d', '\u2019', '\u00bb', ')', ']', '}'];
+  function isSentenceTerminator(character) {
+    return SENTENCE_TERMINATORS.includes(character);
+  }
+  function isSentenceCloser(character) {
+    return SENTENCE_CLOSERS.includes(character);
+  }
+  function sentenceBoundsAt(text, offset) {
+    const source = String(text ?? '');
+    const length = source.length;
+    if (!length) return { start: 0, end: 0 };
+    const rawOffset = Number(offset);
+    let index = Number.isFinite(rawOffset) ? Math.floor(rawOffset) : 0;
+    index = Math.max(0, Math.min(length, index));
+    if (index === length && length > 0) index = length - 1;
+
+    let firstText = 0;
+    while (firstText < length && /\s/u.test(source[firstText])) firstText += 1;
+    let lastText = length;
+    while (lastText > firstText && /\s/u.test(source[lastText - 1])) lastText -= 1;
+    if (firstText >= lastText) return { start: 0, end: 0 };
+    index = Math.max(firstText, Math.min(lastText - 1, index));
+
+    let end = length;
+    let i = index;
+    while (i < length) {
+      if (isSentenceTerminator(source[i])) {
+        let j = i + 1;
+        while (j < length && isSentenceTerminator(source[j])) j += 1;
+        while (j < length && isSentenceCloser(source[j])) j += 1;
+        if (j >= length || /\s/u.test(source[j])) {
+          end = j;
+          break;
+        }
+        i = j;
+        continue;
+      }
+      i += 1;
+    }
+
+    let start = 0;
+    let k = Math.min(index, end) - 1;
+    while (k >= 0) {
+      if (isSentenceTerminator(source[k])) {
+        let runStart = k;
+        while (runStart > 0 && isSentenceTerminator(source[runStart - 1])) runStart -= 1;
+        let runEnd = k + 1;
+        while (runEnd < length && isSentenceTerminator(source[runEnd])) runEnd += 1;
+        while (runEnd < length && isSentenceCloser(source[runEnd])) runEnd += 1;
+        if (runEnd >= length || /\s/u.test(source[runEnd])) {
+          start = runEnd;
+          break;
+        }
+        k = runStart - 1;
+        continue;
+      }
+      k -= 1;
+    }
+
+    while (start < end && /\s/u.test(source[start])) start += 1;
+    while (end > start && /\s/u.test(source[end - 1])) end -= 1;
+    return { start, end };
+  }
+  function textOffsetForPosition(parts, position) {
+    if (!Array.isArray(parts) || !parts.length || !position || !position.node) return -1;
+    let cursor = 0;
+    for (const part of parts) {
+      const partText = String(part?.text ?? '');
+      if (part?.node === position.node) {
+        const raw = Number(position.offset);
+        const local = Number.isFinite(raw) ? Math.max(0, Math.min(partText.length, Math.floor(raw))) : 0;
+        return cursor + local;
+      }
+      cursor += partText.length;
+    }
+    return -1;
+  }
+  function textPositionAtOffset(parts, offset) {
+    if (!Array.isArray(parts) || !parts.length) return null;
+    let total = 0;
+    for (const part of parts) total += String(part?.text ?? '').length;
+    if (!total) return null;
+    const raw = Number(offset);
+    const target = Number.isFinite(raw) ? Math.max(0, Math.min(total, Math.floor(raw))) : 0;
+    let cursor = 0;
+    let lastReal = null;
+    let snapToNext = false;
+    for (const part of parts) {
+      const partText = String(part?.text ?? '');
+      const node = part?.node || null;
+      if (!node) {
+        if (partText.length > 0 && target >= cursor && target < cursor + partText.length) snapToNext = true;
+        cursor += partText.length;
+        continue;
+      }
+      if (snapToNext) return { node, offset: 0 };
+      if (target >= cursor && target < cursor + partText.length) {
+        return { node, offset: target - cursor };
+      }
+      lastReal = { node, offset: partText.length };
+      cursor += partText.length;
+    }
+    return lastReal;
+  }
+  function textRangePositionsAtSpan(parts, span) {
+    if (!span) return null;
+    const start = textPositionAtOffset(parts, span.start);
+    const end = textPositionAtOffset(parts, span.end);
+    if (!start || !end) return null;
+    return {
+      startNode: start.node,
+      startOffset: start.offset,
+      endNode: end.node,
+      endOffset: end.offset,
+    };
+  }
   // [article-helpers:end]
 
   // On an extension reload Chrome does not re-run content scripts in existing
@@ -1403,6 +1523,84 @@
     jumpToPageSegment(index);
   }
 
+  // Double-click a sentence/paragraph: select the whole sentence (or the whole
+  // paragraph when it has no sentence punctuation) and show the existing read
+  // button. The read pipeline itself is untouched (no auto-start on dblclick).
+  function findTextBlock(node) {
+    let current = node && node.nodeType === 3 ? node.parentNode : node;
+    while (current && current.nodeType === 1) {
+      if (PAGE_BLOCK_TAGS.includes(domTagName(current))) return current;
+      current = current.parentNode || null;
+    }
+    return null;
+  }
+
+  function doubleClickTextPosition(event) {
+    const atPoint = caretPositionAtPoint(document, event.clientX, event.clientY);
+    if (atPoint && atPoint.node && atPoint.node.nodeType === 3) return atPoint;
+    const selection = window.getSelection?.();
+    if (selection && selection.isCollapsed === false) {
+      const start = selectionStartPosition(window);
+      if (start && start.node && start.node.nodeType === 3) return start;
+    }
+    if (event.target && event.target.nodeType === 3) {
+      return { node: event.target, offset: Number(event.targetOffset) || 0 };
+    }
+    return atPoint && atPoint.node ? atPoint : null;
+  }
+
+  function applyRangeSelection(range) {
+    try {
+      const selection = window.getSelection?.();
+      if (!selection) return false;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function selectSentenceOrParagraph(event) {
+    const position = doubleClickTextPosition(event);
+    if (!position) return false;
+    const block = findTextBlock(position.node) || (event.target ? findTextBlock(event.target) : null);
+    if (!block) return false;
+    const parts = [];
+    collectLeafTextParts(block, parts);
+    const fullText = parts.map((part) => part.text).join('');
+    if (!fullText.trim()) return false;
+    const offset = textOffsetForPosition(parts, position);
+    const span = offset >= 0 ? sentenceBoundsAt(fullText, offset) : { start: 0, end: fullText.length };
+    const endpoints = textRangePositionsAtSpan(parts, span);
+    if (!endpoints) return false;
+    let range;
+    try {
+      range = document.createRange();
+      range.setStart(endpoints.startNode, endpoints.startOffset);
+      range.setEnd(endpoints.endNode, endpoints.endOffset);
+    } catch {
+      return false;
+    }
+    return applyRangeSelection(range);
+  }
+
+  function onDoubleClick(event) {
+    if (!enabled) return;
+    if (isOwnElement(event.target)) return;
+    if (isInteractiveClickTarget(event.target)) return;
+    if (!selectSentenceOrParagraph(event)) return;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    reportSelectionState();
+    const text = selectedText();
+    if (!text) {
+      dismissReadButton();
+      return;
+    }
+    warmNeural();
+    showReadButton(event.clientX, event.clientY, text);
+  }
+
   function onMouseUp(event) {
     rememberPointer(event);
     if (isOwnElement(event.target)) return;
@@ -1452,6 +1650,7 @@
   listen(document, 'keyup', onKeyUp, true);
   listen(document, 'mousedown', onMouseDown, true);
   listen(document, 'click', onPageClick, true);
+  listen(document, 'dblclick', onDoubleClick, true);
   listen(document, 'keydown', onKeyDown, true);
   listen(document, 'selectionchange', onSelectionChange);
   listen(window, 'scroll', onScroll, { passive: true });

@@ -645,6 +645,25 @@ Edge bằng `EDGE_BIN=...`, ép có cửa sổ bằng `E2E_HEADED=1`.
   click/caret/selection trong block `[article-helpers]` (kèm parity với `lib/article.js`),
   static pins cho click-to-read/read-from-cursor/popup/options/README; full `npm test` xanh.
 
+## Đọc nhanh: click đúp câu/đoạn văn (TEXT2SPEAK-22)
+
+- **Click đúp vào câu/đoạn** (khi extension bật): listener `dblclick` trên `document` (`onDoubleClick`)
+  tự bôi đen cả câu chứa vị trí click bằng `sentenceBoundsAt()` (cắt theo dấu kết câu `.!?…`,
+  không tách nhầm số thập phân như `3.14`, gồm cả dấu đóng ngoặc/kép) rồi gọi `showReadButton()`
+  để hiện nút **Đọc** như thao tác bôi đen thường.
+- **Cả đoạn văn**: nếu đoạn không có dấu kết câu (hoặc câu chiếm trọn đoạn) thì toàn bộ đoạn được
+  bôi đen; `textOffsetForPosition()`/`textPositionAtOffset()`/`textRangePositionsAtSpan()` dựng
+  `Range` xuyên nhiều text node/inline; `applyRangeSelection()` đặt `window.getSelection()`
+  (`removeAllRanges` + `addRange`).
+- **Không đổi cách đọc**: `onDoubleClick` không tự gọi `startReading()`/`startPageReading()`/
+  `tts/speak` — chỉ bôi đen và hiện nút đọc. Click-to-read khi đang đọc trang (`onPageClick`),
+  đọc từ con trỏ (`readFromCursor`) và luồng bôi đen → **Đọc** giữ nguyên. Click đúp vào
+  link/form control (`isInteractiveClickTarget`), nút nổi của extension hoặc khi extension tắt
+  thì giữ hành vi mặc định của trình duyệt.
+- **Kiểm thử**: `tests/double-click.test.js` phủ `sentenceBoundsAt()`/offset helpers + parity
+  block `[article-helpers]` với `lib/article.js` + static pins cho `dblclick`/`onDoubleClick`/
+  Selection API/không auto-read; full `npm test` xanh.
+
 ## Lịch sử engine
 
 Bản 3.1.0 thay engine Piper/VITS WASM (một giọng Việt, tải model vào OPFS) bằng **native
