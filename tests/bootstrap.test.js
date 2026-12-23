@@ -294,6 +294,8 @@ test('scripts/bootstrap.ps1 -WhatIf: previews install on a blank machine, writes
       assert.match(output, /Mode\s*:\s*auto -> install/u, 'auto mode without launcher.cmd must select install');
       assert.match(output, /already exists at .*voices\.json - kept as-is/u, 'existing voices.json must not be overwritten');
       assert.match(output, /Would run smoke test/u, 'must preview the smoke step');
+      assert.ok(output.includes(`Would run smoke test: "${dummyPython}" -u`),
+        `smoke preview must use the resolved -PythonPath interpreter: ${output}`);
       assert.equal(readFileSync(voicesFile, 'utf8'), sentinel, 'existing voices.json must stay untouched');
       assert.equal(existsSync(installDir), false, `dry-run pass ${pass} must not create ${installDir}`);
       assert.equal(existsSync(modelDir), false, `dry-run pass ${pass} must not create ${modelDir}`);
@@ -355,7 +357,19 @@ test('scripts/bootstrap.ps1 -WhatIf: fresh machine preview without -PythonPath o
     const installDir = path.join(tmp, 'ReadAloudLite');
     const modelDir = path.join(tmp, 'missing-models');
     const voicesFile = path.join(tmp, 'voices.json');
-    const env = freshMachineEnv();
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+    // Hermetic: empty per-user/system roots and a PATH without py.exe/python
+    // so Find-BasePython311 cannot see a host-installed Python 3.11. On a real
+    // fresh machine (and on a host that already ran bootstrap/winget) this
+    // preview must still choose to install Python 3.11 and create the venv.
+    const env = freshMachineEnv({
+      LOCALAPPDATA: path.join(tmp, 'localappdata'),
+      APPDATA: path.join(tmp, 'appdata'),
+      ProgramFiles: path.join(tmp, 'ProgramFiles'),
+      'ProgramFiles(x86)': path.join(tmp, 'ProgramFiles(x86)'),
+      ProgramW6432: path.join(tmp, 'ProgramFiles'),
+      Path: `${systemRoot}\\System32;${systemRoot}\\System32\\WindowsPowerShell\\v1.0`,
+    });
 
     const result = runPowerShell([
       '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT,
@@ -374,12 +388,65 @@ test('scripts/bootstrap.ps1 -WhatIf: fresh machine preview without -PythonPath o
       `preview must show the resolved install.ps1 call: ${output}`);
     assert.match(output, /Would copy host files .*NativeMessagingHosts/u, `preview must describe install.ps1 output: ${output}`);
     assert.match(output, /Would run smoke test/u, 'preview must show the smoke step');
+    assert.match(output, /Would run smoke test: ".*\\venv\\Scripts\\python\.exe" /u,
+      `fresh-machine smoke preview must use the venv python that would be created: ${output}`);
     assert.match(output, /nothing was downloaded, installed, copied or written/u, output);
     assert.doesNotMatch(`${result.stderr || ''}`, /Cannot bind argument|Không thấy python\.exe/u,
       `preview must not fail on the not-yet-created venv python: ${describeResult(result)}`);
     assert.equal(existsSync(installDir), false, 'fresh-machine preview must not create the install dir');
     assert.equal(existsSync(modelDir), false, 'fresh-machine preview must not create the model dir');
     assert.equal(existsSync(voicesFile), false, 'fresh-machine preview must not create voices.json');
+    // PowerShell itself may create its own cache dirs under the temp LOCALAPPDATA;
+    // the bootstrap script must not write any install tree or Python there.
+    assert.equal(existsSync(path.join(tmp, 'localappdata', 'ReadAloudLite')), false, 'fresh-machine preview must not create ReadAloudLite under LOCALAPPDATA');
+    assert.equal(existsSync(path.join(tmp, 'localappdata', 'Programs', 'Python')), false, 'fresh-machine preview must not create a Python dir under LOCALAPPDATA');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('scripts/bootstrap.ps1 -WhatIf: unusable python.exe at the default Python311 locations is rejected and preview still installs', { skip: SKIP }, () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'readaloud-bootstrap-'));
+  try {
+    const localAppData = path.join(tmp, 'localappdata');
+    const programFiles = path.join(tmp, 'ProgramFiles');
+    // Non-working stubs at every fixed candidate path Find-BasePython311 probes.
+    const fakeCandidates = [
+      path.join(localAppData, 'Programs', 'Python', 'Python311', 'python.exe'),
+      path.join(programFiles, 'Python311', 'python.exe'),
+    ];
+    for (const fake of fakeCandidates) {
+      mkdirSync(path.dirname(fake), { recursive: true });
+      writeFileSync(fake, 'MZ not a working interpreter');
+    }
+    const installDir = path.join(tmp, 'ReadAloudLite');
+    const modelDir = path.join(tmp, 'missing-models');
+    const voicesFile = path.join(tmp, 'voices.json');
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+    const env = freshMachineEnv({
+      LOCALAPPDATA: localAppData,
+      APPDATA: path.join(tmp, 'appdata'),
+      ProgramFiles: programFiles,
+      'ProgramFiles(x86)': path.join(tmp, 'ProgramFiles(x86)'),
+      ProgramW6432: programFiles,
+      Path: `${systemRoot}\\System32;${systemRoot}\\System32\\WindowsPowerShell\\v1.0`,
+    });
+
+    const result = runPowerShell([
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT,
+      '-WhatIf', '-SkipModel',
+      '-ModelDir', modelDir,
+      '-VoicesFile', voicesFile,
+      '-InstallDir', installDir,
+    ], 90_000, env);
+    assert.equal(result.status, 0, `unusable Python311 candidates must not crash the preview: ${describeResult(result)}`);
+    const output = `${result.stdout || ''}\n${result.stderr || ''}`;
+    assert.ok(output.includes('Would install Python 3.11'), `unusable candidates must not count as an installed Python 3.11: ${output}`);
+    assert.ok(output.includes('Would create venv'), `preview must still plan to create the venv: ${output}`);
+    assert.equal(existsSync(installDir), false, 'preview must not create the install dir');
+    assert.equal(existsSync(voicesFile), false, 'preview must not create voices.json');
+    assert.equal(readFileSync(fakeCandidates[0], 'utf8'), 'MZ not a working interpreter', 'preview must not touch candidate python.exe');
+    assert.equal(readFileSync(fakeCandidates[1], 'utf8'), 'MZ not a working interpreter', 'preview must not touch candidate python.exe');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

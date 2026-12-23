@@ -314,7 +314,7 @@ Zip phát hành `readaloud-lite-<version>.zip` chứa nguyên cây trên. **Khô
 
 ## 8. Cài đặt (happy path)
 
-`install.ps1` **portable**: script không chứa đường dẫn máy dev nào; mọi đường dẫn được dò lúc cài (hoặc truyền qua tham số / biến môi trường) rồi **sinh** `launcher.cmd` từ kết quả. Chạy từ thư mục gốc repo extension (nơi có `manifest.json`). Trình tự cài từ máy trống (tải Python 3.11, packages, model Hugging Face, tạo `voices.json`): [`setup.md`](setup.md); một lệnh duy nhất là `scripts\bootstrap.ps1` (xem §7). `install.ps1`/`update-host.ps1` là low-level (không tự tải Python/packages/model/voices).
+`install.ps1` **portable**: script không chứa đường dẫn máy dev nào; mọi đường dẫn được dò lúc cài (hoặc truyền qua tham số / biến môi trường) rồi **sinh** `launcher.cmd` từ kết quả. Chạy từ thư mục gốc repo extension (nơi có `manifest.json`). Trình tự cài từ máy trống (tải Python 3.11, packages, model Hugging Face, tạo `voices.json`): [`setup.md`](setup.md); một lệnh duy nhất là `scripts\bootstrap.ps1` (xem §0 và §8). `install.ps1`/`update-host.ps1` là low-level (không tự tải Python/packages/model/voices).
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\host\install.ps1           # tự dò rồi cài

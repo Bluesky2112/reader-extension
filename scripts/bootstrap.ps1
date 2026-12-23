@@ -424,10 +424,12 @@ print("voices:", len(names))
 function Invoke-HostSmoke {
   param(
     [Parameter(Mandatory)][string]$InstalledHostDir,
-    [Parameter(Mandatory)][string]$InstalledLauncherPath
+    [Parameter(Mandatory)][string]$InstalledLauncherPath,
+    [string]$PythonExe = ''
   )
   if ($WhatIfPreference) {
-    Write-Host "  Would run smoke test: `"$venvPython`" -u `"$InstalledHostDir\_smoke.py`" with the launcher interpreter/env."
+    $previewPython = if (-not [string]::IsNullOrWhiteSpace($PythonExe)) { $PythonExe } else { $venvPython }
+    Write-Host "  Would run smoke test: `"$previewPython`" -u `"$InstalledHostDir\_smoke.py`" with the launcher interpreter/env."
     return
   }
   $installed = Read-LauncherValues -LauncherPath $InstalledLauncherPath
@@ -751,7 +753,7 @@ function Invoke-InstallFlow {
 
   Write-Host ''
   Write-Host '[5/5] Smoke test installed host\_smoke.py'
-  Invoke-HostSmoke -InstalledHostDir $hostDir -InstalledLauncherPath $launcherPath
+  Invoke-HostSmoke -InstalledHostDir $hostDir -InstalledLauncherPath $launcherPath -PythonExe $finalPython
 }
 
 # ---------------------------------------------------------------------------
