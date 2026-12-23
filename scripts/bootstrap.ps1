@@ -148,6 +148,33 @@ function Test-PythonExe {
   }
 }
 
+function Assert-PythonPath {
+  <# Validate a resolved interpreter value and return ONE scalar python.exe
+     path (or $null when the value is $null). Rejects arrays/collections (e.g.
+     leaked winget output) and non-usable paths with a clear error so an array
+     is never passed to `& $exe`. -AllowMissing skips the on-disk check only
+     for -WhatIf previews of a not-yet-created venv. #>
+  param(
+    [AllowNull()][object]$Value,
+    [Parameter(Mandatory)][string]$Label,
+    [switch]$AllowMissing
+  )
+  if ($null -eq $Value) { return $null }
+  if ($Value -isnot [string]) {
+    $count = ''
+    if ($Value -is [System.Collections.ICollection]) { $count = " ($($Value.Count) items)" }
+    throw "$Label resolved to $($Value.GetType().Name)$count instead of a single python.exe path; refusing to use it as an interpreter."
+  }
+  $path = $Value.Trim()
+  if ([string]::IsNullOrWhiteSpace($path)) {
+    throw "$Label resolved to an empty python path; expected a single python.exe path."
+  }
+  if (-not $AllowMissing -and -not (Test-PythonExe -Path $path)) {
+    throw "$Label does not point at a usable python.exe: $path (must be a real non-empty .exe, not a .cmd/.bat shim or the 0-byte Microsoft Store alias)."
+  }
+  return $path
+}
+
 function Invoke-PythonCode {
   <# Run python.exe with -c code; returns @{ ExitCode; Output } without letting
      native stderr abort the script under $ErrorActionPreference = 'Stop'. #>
@@ -331,7 +358,7 @@ function Ensure-Model {
       $previous = $ErrorActionPreference
       $ErrorActionPreference = 'Continue'
       try {
-        & $PythonExe -c "from huggingface_hub import snapshot_download; snapshot_download('pnnbao-ump/VieNeu-TTS-v3-Turbo', allow_patterns=['onnx_update/*'])"
+        & $PythonExe -c "from huggingface_hub import snapshot_download; snapshot_download('pnnbao-ump/VieNeu-TTS-v3-Turbo', allow_patterns=['onnx_update/*'])" 2>&1 | Out-Host
         $backboneExit = $LASTEXITCODE
       } finally {
         $ErrorActionPreference = $previous
@@ -346,7 +373,7 @@ function Ensure-Model {
       $previous = $ErrorActionPreference
       $ErrorActionPreference = 'Continue'
       try {
-        & $PythonExe -c "from huggingface_hub import snapshot_download; snapshot_download('OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX')"
+        & $PythonExe -c "from huggingface_hub import snapshot_download; snapshot_download('OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX')" 2>&1 | Out-Host
         $codecExit = $LASTEXITCODE
       } finally {
         $ErrorActionPreference = $previous
@@ -409,7 +436,7 @@ print("voices:", len(names))
   $previous = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
   try {
-    $generateVoices | & $PythonExe - $VoicesFilePath
+    $generateVoices | & $PythonExe - $VoicesFilePath 2>&1 | Out-Host
     $voicesExit = $LASTEXITCODE
   } finally {
     $ErrorActionPreference = $previous
@@ -433,8 +460,8 @@ function Invoke-HostSmoke {
     return
   }
   $installed = Read-LauncherValues -LauncherPath $InstalledLauncherPath
-  $smokePython = Get-LauncherEnv -Values $installed -Name 'READALOUD_PY'
-  if (-not $smokePython -or -not (Test-Path -LiteralPath $smokePython -PathType Leaf)) {
+  $smokePython = Assert-PythonPath -Value (Get-LauncherEnv -Values $installed -Name 'READALOUD_PY') -Label "READALOUD_PY in $InstalledLauncherPath"
+  if (-not $smokePython) {
     throw "Cannot run _smoke.py: READALOUD_PY was not found in $InstalledLauncherPath. Re-run host\install.ps1 -PythonPath <venv\Scripts\python.exe>."
   }
   $smokeScript = Join-Path $InstalledHostDir '_smoke.py'
@@ -452,7 +479,7 @@ function Invoke-HostSmoke {
   $ErrorActionPreference = 'Continue'
   Push-Location $InstalledHostDir
   try {
-    & $smokePython -u $smokeScript
+    & $smokePython -u $smokeScript 2>&1 | Out-Host
     $smokeExit = $LASTEXITCODE
   } finally {
     Pop-Location
@@ -513,7 +540,7 @@ function Find-BasePython311 {
   }
   foreach ($candidate in $candidates) {
     if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
-    if (Test-Python31164 -PythonExe $candidate) { return $candidate }
+    if (Test-Python31164 -PythonExe $candidate) { return [string]$candidate }
     Write-Verbose "Rejected Python 3.11 candidate: $candidate"
   }
   return $null
@@ -521,14 +548,16 @@ function Find-BasePython311 {
 
 function Install-Python311 {
   <# Per-user install, no admin: winget first, then the official python.org
-     64-bit installer silent per-user. Returns the discovered python.exe or null. #>
+     64-bit installer silent per-user. Returns ONLY the single discovered
+     python.exe path (scalar string) or $null; installer output is routed to
+     the host and never enters the success stream. #>
   $winget = Get-Command winget -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($winget) {
     Write-Host '  Installing Python 3.11 64-bit per-user with winget...'
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-      & winget install -e --id Python.Python.3.11 --scope user --accept-package-agreements --accept-source-agreements
+      & winget install -e --id Python.Python.3.11 --scope user --accept-package-agreements --accept-source-agreements 2>&1 | Out-Host
       $wingetExit = $LASTEXITCODE
     } catch {
       $wingetExit = 1
@@ -536,8 +565,8 @@ function Install-Python311 {
       $ErrorActionPreference = $previous
     }
     if ($wingetExit -ne 0) { Write-Warning "winget install exited $wingetExit; trying the python.org installer fallback." }
-    $found = Find-BasePython311
-    if ($found) { return $found }
+    $found = Assert-PythonPath -Value (Find-BasePython311) -Label 'Find-BasePython311'
+    if ($found) { return [string]$found }
   } else {
     Write-Host '  winget not found; using the official python.org installer fallback.'
   }
@@ -550,7 +579,7 @@ function Install-Python311 {
   $ErrorActionPreference = 'Continue'
   try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    Invoke-WebRequest -Uri $installerUrl -OutFile $installerPath -UseBasicParsing
+    Invoke-WebRequest -Uri $installerUrl -OutFile $installerPath -UseBasicParsing | Out-Null
     $installerArgs = @('/quiet', 'InstallAllUsers=0', 'PrependPath=0', 'Include_test=0', 'Include_launcher=0')
     $proc = Start-Process -FilePath $installerPath -ArgumentList $installerArgs -Wait -PassThru
     if ($proc.ExitCode -ne 0) { Write-Warning "Python installer exited $($proc.ExitCode)." }
@@ -559,7 +588,7 @@ function Install-Python311 {
   } finally {
     $ErrorActionPreference = $previous
   }
-  return (Find-BasePython311)
+  return (Assert-PythonPath -Value (Find-BasePython311) -Label 'Find-BasePython311')
 }
 
 # ---------------------------------------------------------------------------
@@ -618,7 +647,9 @@ function Invoke-InstallFlow {
   # Priority 4: find a Python 3.11 64-bit base (or install it per-user) then
   # create the default venv.
   if (-not $finalPython) {
-    if (-not $basePython) { $basePython = Find-BasePython311 }
+    if (-not $basePython) {
+      $basePython = Assert-PythonPath -Value (Find-BasePython311) -Label 'Find-BasePython311'
+    }
     if (-not $basePython) {
       if ($Offline) {
         Write-Host '  No Python 3.11 64-bit found and -Offline was given: cannot download/install Python.'
@@ -628,7 +659,7 @@ function Invoke-InstallFlow {
       if ($WhatIfPreference) {
         Write-Host '  Would install Python 3.11 64-bit per-user if missing (winget install -e --id Python.Python.3.11 --scope user; fallback: official python.org 64-bit installer, silent per-user).'
       } else {
-        $basePython = Install-Python311
+        $basePython = Assert-PythonPath -Value (Install-Python311) -Label 'Install-Python311'
         if (-not $basePython) {
           Write-Host ''
           Write-Host 'Could not install Python 3.11 automatically (winget unavailable/failed and the python.org download failed - no network?).'
@@ -646,6 +677,7 @@ function Invoke-InstallFlow {
       $finalPython = $venvPython
       $pythonSource = 'default venv'
     } else {
+      $basePython = Assert-PythonPath -Value $basePython -Label 'Base Python 3.11 for venv'
       Write-Host "  Creating venv: $venvDir (from $basePython)"
       New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
       $previous = $ErrorActionPreference
@@ -665,6 +697,7 @@ function Invoke-InstallFlow {
     }
   }
 
+  $finalPython = Assert-PythonPath -Value $finalPython -Label 'Resolved Python interpreter' -AllowMissing:$WhatIfPreference
   Write-Host "  Python : $finalPython [$pythonSource]"
 
   # Packages: skip when already importable; otherwise pip install -r host\requirements.txt.
@@ -822,6 +855,9 @@ function Invoke-UpdateFlow {
     if ($resolvedPython -and $existingPy -and ($resolvedPython -ne (Resolve-FullPath -Path $existingPy -Base $repoRoot))) {
       Write-Host "  Repair: launcher READALOUD_PY was '$existingPy' (unusable); using '$resolvedPython' [$pythonSource]."
     }
+  }
+  if ($resolvedPython) {
+    $resolvedPython = Assert-PythonPath -Value $resolvedPython -Label 'Resolved update Python interpreter' -AllowMissing:$WhatIfPreference
   }
   if ($resolvedPython) { Write-Host "  Python : $resolvedPython [$pythonSource]" } else { Write-Host '  Python : (auto-detect preview)' }
 
