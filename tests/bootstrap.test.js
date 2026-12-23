@@ -164,6 +164,30 @@ test('scripts/bootstrap.ps1: Python 3.11 64-bit resolution, real python.exe only
   assert.match(source, /Manual fix|Re-run this script/u, 'failure must print clear manual instructions');
 });
 
+test('scripts/bootstrap.ps1: Install-Python311 returns only a scalar python.exe path; winget/installer output never enters the success stream (TEXT2SPEAK-24)', () => {
+  const source = readFileSync(SCRIPT, 'utf8');
+  const fn = source.match(/function\s+Install-Python311\s*\{[\s\S]*?\n\}/u);
+  assert.ok(fn, 'Install-Python311 function must exist');
+  const body = fn[0];
+
+  const wingetLine = body.match(/^.*& winget install -e --id Python\.Python\.3\.11[^\r\n]*/mu);
+  assert.ok(wingetLine, 'winget install command must be present');
+  assert.match(wingetLine[0], /(\|\s*Out-(?:Host|Null)\b|>\s*\$null\b)/u,
+    'winget stdout must be piped/redirected so it never mixes into the Install-Python311 return value');
+
+  const webLine = body.match(/^.*Invoke-WebRequest[^\r\n]*/mu);
+  assert.ok(webLine, 'python.org fallback must use Invoke-WebRequest');
+  assert.match(webLine[0], /\|\s*Out-Null\b/u, 'Invoke-WebRequest output must not leak into the return value');
+
+  assert.match(body, /Assert-PythonPath[\s\S]*Find-BasePython311/u,
+    'Install-Python311 must validate the discovered path as a single scalar python.exe');
+  assert.match(source, /function\s+Assert-PythonPath\b/u, 'scalar python.exe path validation helper must exist');
+  for (const receiver of ['$basePython', '$finalPython', '$resolvedPython']) {
+    assert.match(source, new RegExp(`${receiver.replace('$', '\\$')}\\s*=\\s*Assert-PythonPath\\b`, 'u'),
+      `${receiver} must be validated through Assert-PythonPath before use`);
+  }
+});
+
 test('scripts/bootstrap.ps1: model download uses exactly the two repos + allow_patterns for backbone, skip/offline/skipmodel', () => {
   const source = readFileSync(SCRIPT, 'utf8');
 
@@ -261,6 +285,53 @@ test('scripts/bootstrap.ps1 parses cleanly with the PowerShell parser', { skip: 
   const result = runPowerShell(['-NoProfile', '-NonInteractive', '-Command', command], 30_000);
   assert.equal(result.status, 0, describeResult(result));
   assert.match(result.stdout, /PARSE_OK/u, describeResult(result));
+});
+
+test('scripts/bootstrap.ps1 Install-Python311: noisy winget stub does not leak into the returned scalar path (TEXT2SPEAK-24)', { skip: SKIP }, () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'readaloud-bootstrap-winget-'));
+  try {
+    const binDir = path.join(tmp, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const stubPython = path.join(tmp, 'python.exe');
+    writeFileSync(stubPython, 'MZ stub python.exe for Install-Python311 test');
+    const wingetStub = [
+      '@echo off',
+      'echo winget line 1: Found Python 3.11 [Python.Python.3.11]',
+      'echo winget line 2: Successfully installed',
+      'echo winget line 3: extra noise',
+      'exit /b 0',
+      '',
+    ].join('\r\n');
+    writeFileSync(path.join(binDir, 'winget.cmd'), wingetStub, 'ascii');
+
+    const escapedScript = SCRIPT.replace(/'/gu, "''");
+    const escapedStubPython = stubPython.replace(/'/gu, "''");
+    const escapedBin = binDir.replace(/'/gu, "''");
+    const command = [
+      `$env:Path = '${escapedBin};' + $env:Path`,
+      '$tokens = $null; $errors = $null',
+      `$ast = [System.Management.Automation.Language.Parser]::ParseFile('${escapedScript}', [ref]$tokens, [ref]$errors)`,
+      "$wanted = @('Test-PythonExe', 'Invoke-PythonCode', 'Test-Python31164', 'Assert-PythonPath', 'Find-BasePython311', 'Install-Python311')",
+      '$fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($wanted -contains $n.Name) }, $true)',
+      'foreach ($fn in $fns) { . ([scriptblock]::Create($fn.Extent.Text)) }',
+      `function Find-BasePython311 { return '${escapedStubPython}' }`,
+      '$result = Install-Python311',
+      "$kind = if ($null -eq $result) { 'null' } elseif ($result -is [string]) { 'string' } else { $result.GetType().FullName }",
+      'Write-Output "RESULT_KIND=$kind"',
+      'Write-Output "RESULT_COUNT=$(@($result).Count)"',
+      'Write-Output "RESULT_VALUE=$result"',
+      `try { $null = Assert-PythonPath -Value @('winget line 1', '${escapedStubPython}') -Label 'Resolved Python'; Write-Output 'ARRAY_CHECK=no-throw' } catch { Write-Output "ARRAY_CHECK=throw:$($_.Exception.Message)" }`,
+    ].join('; ');
+    const result = runPowerShell(['-NoProfile', '-NonInteractive', '-Command', command], 60_000);
+    assert.equal(result.status, 0, describeResult(result));
+    assert.match(result.stdout, /RESULT_KIND=string/u, describeResult(result));
+    assert.match(result.stdout, /RESULT_COUNT=1/u, describeResult(result));
+    assert.ok(result.stdout.includes(`RESULT_VALUE=${stubPython}`), describeResult(result));
+    assert.doesNotMatch(result.stdout, /RESULT_VALUE=.*winget line/u, 'winget stdout must not be mixed into the returned path');
+    assert.match(result.stdout, /ARRAY_CHECK=throw:.*instead of a single python\.exe path/u, describeResult(result));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('scripts/bootstrap.ps1 -WhatIf: previews install on a blank machine, writes nothing, keeps existing voices.json, repeatable', { skip: SKIP }, () => {
