@@ -22,9 +22,16 @@ create `voices.json` (plus every config flag).
 
 ## Requirements
 
-Nothing is hardcoded: `install.ps1` detects each path on the machine it runs on.
-Pass `-PythonPath`, `-ModelDir`, `-VoicesFile` (or set `READALOUD_PY`,
-`READALOUD_MODEL`, `READALOUD_VOICES`) to override.
+On a blank Windows machine, `scripts\bootstrap.ps1` (from the repo root) installs
+everything below in one idempotent, per-user command (no admin): Python 3.11
+64-bit via winget or the official python.org installer, the default venv +
+`pip install -r host\requirements.txt`, the VieNeu/MOSS model snapshots, and
+`voices.json` (from `vieneu`) if missing — then runs `host\install.ps1` and
+`host\_smoke.py`. `install.ps1` itself still only detects and copies (low-level):
+it never downloads a model or installs Python. Nothing is hardcoded: `install.ps1`
+detects each path on the machine it runs on. Pass `-PythonPath`, `-ModelDir`,
+`-VoicesFile` (or set `READALOUD_PY`, `READALOUD_MODEL`, `READALOUD_VOICES`) to
+override.
 
 | Item | Detection order | Notes |
 |---|---|---|
@@ -72,7 +79,18 @@ punctuation.
 
 ## Install / uninstall
 
-Run from the repository root (the folder with `manifest.json`):
+One-command bootstrap for a new machine (installs Python 3.11 + venv + packages,
+downloads the model, creates `voices.json` if missing, installs the host and
+smoke-tests it; idempotent, no admin, no machine-specific path):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1 -WhatIf   # preview only
+```
+
+`install.ps1` is the low-level step (detect/copy/generate launcher/registry); it
+does not download Python, packages or the model. Run it from the repository root
+(the folder with `manifest.json`):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\host\install.ps1              # auto-detect, no admin
@@ -115,6 +133,17 @@ khi cập nhật code `host/`, chạy **một lệnh** từ thư mục gốc rep
 không cần admin, không in secrets):
 
 ```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1            # auto -> update khi đã cài
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1 -Mode update -WhatIf   # xem trước
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1 -Mode update -NoKill   # không dừng host cũ
+```
+
+`bootstrap.ps1` đọc `PythonPath`/`ModelDir`/`VoicesFile` từ `launcher.cmd` hiện có, **kiểm tra
+và sửa** giá trị hỏng (Python không import được packages hoặc model/voices không tồn tại → dùng
+tham số/auto-detect khác) rồi gọi `scripts\update-host.ps1`. Script low-level đó vẫn dùng trực
+tiếp được (CLI tương thích cũ):
+
+```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-host.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-host.ps1 -WhatIf   # xem trước
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-host.ps1 -NoKill   # không dừng host cũ
@@ -129,10 +158,10 @@ bằng đúng interpreter/env của launcher. Sau đó **Reload** extension và 
 đọc rồi bôi đen đọc lại.
 
 Khởi động lại trình duyệt/reboot **không** cần chạy script: trình duyệt tự spawn
-`launcher.cmd` đã cài (host tự thoát khi port đóng/EOF). Chỉ chạy `update-host.ps1` khi
-code `host/` trong repo thay đổi (hoặc popup báo **Host cũ — cần cập nhật**). Kiểm tra
-phiên bản: popup hiển thị `host_version`/`host_build` + trạng thái model, hoặc so
-`(Get-FileHash "$env:LOCALAPPDATA\ReadAloudLite\host\tts_engine.py").Hash` với
+`launcher.cmd` đã cài (host tự thoát khi port đóng/EOF). Chỉ chạy `bootstrap.ps1` hoặc
+`update-host.ps1` khi code `host/` trong repo thay đổi (hoặc popup báo **Host cũ — cần cập
+nhật**). Kiểm tra phiên bản: popup hiển thị `host_version`/`host_build` + trạng thái model,
+hoặc so `(Get-FileHash "$env:LOCALAPPDATA\ReadAloudLite\host\tts_engine.py").Hash` với
 `host\tts_engine.py` trong repo.
 
 ## Protocol
